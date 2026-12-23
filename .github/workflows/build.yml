@@ -108,4 +108,10 @@ jobs:
           app=$(find out -name q2-ipg-emu.zip); demo=$(find out -name Demo.ipg)
           unzip -l "$app" | grep -q '\.ipg-emu/q2-ipg-emu$'
           pre=""; case "$TAG" in *-*) pre=--prerelease;; esac
-          gh release create "$TAG" "$app" "$demo" --verify-tag $pre --title "iPod Games ${TAG#v}" --notes-file RELEASE_NOTES.md
+          title="iPod Games ${TAG#v}"
+          if gh release view "$TAG" > /dev/null 2>&1; then # made on the website: fill it in
+            gh release edit "$TAG" $pre --title "$title" --notes-file RELEASE_NOTES.md
+            gh release upload "$TAG" "$app" "$demo" --clobber
+          else
+            gh release create "$TAG" "$app" "$demo" --verify-tag $pre --title "$title" --notes-file RELEASE_NOTES.md
+          fi
