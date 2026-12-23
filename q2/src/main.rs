@@ -196,7 +196,7 @@ impl App {
                     self.canvas.clear(0);
                     self.canvas.picture(&s.frame, opt.fill);
                     let rows = ["Resume".into(),
-                        format!("Sound: {}", if opt.sound { "the game's" } else { "my music" }),
+                        format!("Sound: {}", if !sound::can_take_sound() { "needs a newer Q2 Pod" } else if opt.sound { "the game's" } else { "my music" }),
                         format!("Picture: {}", if opt.fill { "fills the width" } else { "original size" }),
                         format!("Wheel: {}", if opt.touch { "touch" } else { "turn and click" }),
                         "Save and leave".into()];

@@ -13,10 +13,21 @@ imports:
     .zero 0x20 - 11
     .zero 0x10
     .word 1
-    .word sentinel
+    .word audio
 input_stub:
     ldr pc, [pc, #-4]
     .word 0
+audio:                              /* numbered services: a jump each, then a slot each */
+    .ascii "Audio"
+    .zero 0x20 - 5
+    .zero 0x10
+    .word 13
+    .word sentinel
+audio_stub:
+    .rept 13
+    ldr pc, [pc, #(13 * 4 - 8)]
+    .endr
+    .zero 13 * 4
 sentinel:
     .ascii "$$$$ a^n + b^n = c^n | n>2 $$$$"
     .zero 0x40 - 31
@@ -28,6 +39,15 @@ input_poll:                         /* the host looks at r4 and r5: give it noth
     mov r5, #0
     bl input_stub
     pop {r4, r5, r6, pc}
+
+    .globl audio_new, audio_play, audio_data, audio_bytes, audio_rate, audio_channels, audio_bits
+audio_new: b audio_stub             /* (1, slot, 0, 0): a source */
+audio_play: b audio_stub + 2 * 4
+audio_data: b audio_stub + 7 * 4
+audio_bytes: b audio_stub + 8 * 4
+audio_rate: b audio_stub + 10 * 4
+audio_channels: b audio_stub + 11 * 4
+audio_bits: b audio_stub + 12 * 4
 
     .weak __aeabi_lmul
 __aeabi_lmul:                       /* 64-bit multiply, for Thumb code */

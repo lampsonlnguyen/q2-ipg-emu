@@ -136,6 +136,15 @@ mod sound {
         assert_eq!(measure(&mut m, 0.2).1, 0);
     }
     #[test]
+    fn effects_missed_while_the_output_opens_stay_silent() {
+        use {crate::sound::too_late, std::time::Duration};
+        let (now, late) = (Duration::from_millis(30), Duration::from_secs(2));
+        let siren = EappAudioEvent { repeat: true, ..event(AUDIO_EVENT_VOICE, 1, None) };
+        assert!(too_late(&event(AUDIO_EVENT_VOICE, 1, None), late) && too_late(&event(1, 1, None), late));
+        assert!(!too_late(&event(AUDIO_EVENT_VOICE, 1, None), now) && !too_late(&siren, late));
+        for kind in [AUDIO_EVENT_MUSIC, AUDIO_EVENT_MUSIC_STOP, AUDIO_EVENT_VOICE_STOP] { assert!(!too_late(&event(kind, 1, None), late)); }
+    }
+    #[test]
     fn damaged_files_are_only_silent() {
         let Some(p) = tone("bad.m4a", &["-c:a", "aac"]) else { return };
         let good = std::fs::read(&p).unwrap();

@@ -149,48 +149,68 @@ pub fn can_take_sound() -> bool { std::fs::read_to_string("/tmp/q2-addon.caps").
 fn flag(path: &str) -> bool { std::fs::read(path).is_ok_and(|b| b.iter().take(4).any(|&b| b != 0)) }
 
 /// Has the sound while it exists; the player's music comes back after.
-pub struct Output { events: mpsc::Sender<EappAudioEvent>, stop: Arc<AtomicI32>, pause: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
+pub struct Output { events: mpsc::Sender<(Instant, EappAudioEvent)>, stop: Arc<AtomicI32>, pause: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
 
 impl Output {
     pub fn start() -> Option<Output> {
-        if !can_take_sound() { eprintln!("no sound: this Q2 Pod can't hand it to a game"); return None; }
+        if !can_take_sound() { eprintln!("no sound: this Q2 Pod can't hand it to a game (no audio2 in /tmp/q2-addon.caps)"); return None; }
         let (events, inbox) = mpsc::channel();
         let (stop, pause) = (Arc::new(AtomicI32::new(0)), Arc::new(AtomicBool::new(false)));
         let (s, p) = (stop.clone(), pause.clone());
         let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
-            if ask("game\n") { play(&inbox, &s, &p); ask("music\n"); }
+            let mut mixer = Mixer::default();
+            // The output can go away under a game (Bluetooth lost, a DAC
+            // pulled): ask again, and the answer names the one there is now.
+            let mut failures = 0;
+            while s.load(Relaxed) == 0 && failures < 5 {
+                if play(&mut mixer, &inbox, &s, &p) { failures = 0; } else { failures += 1; }
+            }
+            if s.load(Relaxed) == 0 { eprintln!("sound given up"); }
+            ask("music\n");
         }).ok()?;
         Some(Output { events, stop, pause, thread: Some(thread) })
     }
-    pub fn send(&self, e: EappAudioEvent) { let _ = self.events.send(e); }
+    pub fn send(&self, e: EappAudioEvent) { let _ = self.events.send((Instant::now(), e)); }
     pub fn pause(&self, on: bool) { self.pause.store(on, Relaxed); }
 }
 impl Drop for Output {
     fn drop(&mut self) { self.stop.store(1, Relaxed); if let Some(t) = self.thread.take() { let _ = t.join(); } }
 }
 
-fn play(inbox: &mpsc::Receiver<EappAudioEvent>, stop: &AtomicI32, pause: &AtomicBool) {
+/// An effect asked for while the output was still opening is over by now;
+/// music, repeating voices and every stop still count.
+pub fn too_late(e: &EappAudioEvent, age: Duration) -> bool {
+    age > Duration::from_millis(400) && !e.repeat && !matches!(e.resource_type, AUDIO_EVENT_MUSIC | AUDIO_EVENT_MUSIC_STOP | AUDIO_EVENT_MUSIC_PAUSE | AUDIO_EVENT_VOICE_STOP | AUDIO_EVENT_PRELOAD)
+}
+
+/// Take the output and play until told to stop (or it is lost); false if it never opened.
+fn play(mixer: &mut Mixer, inbox: &mpsc::Receiver<(Instant, EappAudioEvent)>, stop: &AtomicI32, pause: &AtomicBool) -> bool {
+    if !ask("game\n") { eprintln!("can't ask for the sound"); return false; }
     let start = Instant::now();
     let answer = loop {
         let text = std::fs::read_to_string(REQUEST).unwrap_or_default();
         let line = text.lines().next().unwrap_or("").trim().to_string();
         if !line.is_empty() && line != "game" { break line; }
-        if stop.load(Relaxed) != 0 || start.elapsed() > Duration::from_secs(4) { eprintln!("no answer to the request for sound"); return; }
+        if stop.load(Relaxed) != 0 { return false; }
+        if start.elapsed() > Duration::from_secs(5) { eprintln!("no answer to the request for sound"); return false; }
         std::thread::sleep(Duration::from_millis(40));
     };
     let mut words = answer.split_whitespace();
     let dev = CString::new(words.next().unwrap_or("")).unwrap_or_default();
     let gain = soft_gain(words.next());
     let err = unsafe { q2_sound_open(dev.as_ptr(), RATE, PERIOD as c_uint, stop.as_ptr()) };
-    if err != 0 { eprintln!("sound output {answer:?}: error {err}"); return; }
-    let (mut mixer, mut out) = (Mixer::default(), [0i16; PERIOD * 2]);
+    if err != 0 { if stop.load(Relaxed) == 0 { eprintln!("sound output {answer:?}: error {err}"); } return false; }
+    eprintln!("sound: playing on {answer:?} after {} ms", start.elapsed().as_millis());
+    let mut out = [0i16; PERIOD * 2];
     let (mut mono, mut swap, mut pass) = (false, false, 0u32);
     while stop.load(Relaxed) == 0 {
         if pass % 86 == 0 { mono = flag("/tmp/q2mono"); swap = flag("/tmp/q2swap"); } // about once a second
         pass += 1;
-        while let Ok(e) = inbox.try_recv() { mixer.event(&e); }
+        while let Ok((at, e)) = inbox.try_recv() { if !too_late(&e, at.elapsed()) { mixer.event(&e); } }
         if pause.load(Relaxed) { out.fill(0); } else { mixer.render(&mut out, gain, mono, swap); }
-        if unsafe { q2_sound_write(out.as_ptr(), PERIOD as c_uint) } < 0 { eprintln!("sound output lost"); break; }
+        let err = unsafe { q2_sound_write(out.as_ptr(), PERIOD as c_uint) };
+        if err < 0 { eprintln!("sound output lost: error {err}"); break; }
     }
     unsafe { q2_sound_close() };
+    true
 }

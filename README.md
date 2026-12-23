@@ -2,7 +2,7 @@
 
 An emulator for iPod click-wheel games on the Shanling Q2 running [Q2 Pod](https://github.com/DiamondBond/q2-pod). It runs the original game program, so a game plays as it was made. You supply your own games; none are included.
 
-> **Status: complete but untested on hardware.** The app, the ARM-to-MIPS recompiler and the sound code pass their tests on a computer and on emulated MIPS. It has not run on a real Q2, and no commercial game has been tried in it yet.
+> **Status: complete but untested on hardware.** The app, the ARM-to-MIPS recompiler and the sound code pass their tests on a computer and on emulated MIPS. It has not run on a real Q2, so its speed there is unknown. Pac-Man and Ms. Pac-Man have been played in it on a computer, with sound and saves; other games may need work.
 
 ## Install
 
@@ -30,7 +30,7 @@ A picture beside a game with the same name (`PAC-MAN.jpg` or `.png` for `PAC-MAN
 
 Options, while playing:
 
-- **Sound:** the game's (your music pauses and carries on when you leave), or your music. Needs Q2 Pod's `audio2`.
+- **Sound:** the game's (your music pauses and carries on when you leave), or your music. Needs Q2 Pod's `audio2`. If a game is silent, `Demo.ipg` (in the build's download) tells whether it is the game or the output: it plays a note every two seconds, and a higher one for Centre.
 - **Picture:** original size, or filling the width.
 - **Wheel:** *turn and click* for most games. *Touch* is for games that read where the finger rests on the wheel: a finger on the screen, or a held side button, then counts as touching that part of the wheel. Kept for each game.
 
@@ -61,6 +61,7 @@ Changes to the core for the Q2: 32-bit atomics (MIPS32 has no 64-bit ones), memo
 
 - Random ARM and Thumb programs run in the interpreter and, recompiled, in a small MIPS simulator; registers, flags, memory and instruction counts must match (`A2M_SEEDS=60000 cargo test --release -p a2m --features sim`).
 - CI runs the `homebrew/` programs on emulated MIPS with and without the recompiler; every picture must be the same.
+- `tools/sound-test.py` runs the whole app with a stand-in for Q2 Pod's sound hand-over and records what reaches the headphone output. CI does it with the Q2 build and the Q2's own alsa-lib, and checks the Demo's notes.
 - `Q2_SCREEN_FILE=out.ppm Q2_CARD_ROOT=DIR q2-ipg-emu` runs the whole app on a computer, taking input on its socket.
 
 ## Build

@@ -105,8 +105,9 @@ int q2_sound_open(const char *dev, unsigned rate, unsigned frames, const volatil
     }
     if (!pcm) return err ? err : -3;
     for (int i = 0; ; i++) {
-        err = pcm_set(pcm, 2 /* S16_LE */, 3 /* interleaved */, 2, rate, 1, (unsigned)(4000000ull * frames / rate));
-        if (err != -EBUSY || on_jack || i >= 49 || *stop) break;
+        /* eight mixes of room, 93 ms: a slow frame must not break the sound */
+        err = pcm_set(pcm, 2 /* S16_LE */, 3 /* interleaved */, 2, rate, 1, (unsigned)(8000000ull * frames / rate));
+        if (err != -EBUSY || i >= (on_jack ? 19 : 49) || *stop) break;
         usleep(100000);
     }
     if (err) { pcm_close(pcm); pcm = 0; return err; }
@@ -115,8 +116,17 @@ int q2_sound_open(const char *dev, unsigned rate, unsigned frames, const volatil
 }
 /* Waits for room, which paces the mixer. */
 int q2_sound_write(const short *data, unsigned frames) {
-    long n = pcm_write(pcm, data, frames);
-    return n < 0 ? pcm_recover(pcm, (int)n, 1) : 0;
+    for (int tries = 0; frames; ) {
+        long n = pcm_write(pcm, data, frames);
+        if (n < 0) { /* ran dry (or slept): start again and write the same piece */
+            int err = pcm_recover(pcm, (int)n, 1);
+            if (err < 0) return err;
+            if (++tries > 3) return (int)n;
+            continue;
+        }
+        data += n * 2; frames -= (unsigned)n;
+    }
+    return 0;
 }
 void q2_sound_close(void) {
     if (!pcm) return;
