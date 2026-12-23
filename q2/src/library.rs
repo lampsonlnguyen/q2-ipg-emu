@@ -47,7 +47,7 @@ pub fn prepare(game: &Path, cache: &Path) -> io::Result<PathBuf> {
     let stem = game.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let to = cache.join(format!("{stem}-{}", meta.len()));
     if to.join(".complete").exists() { return bundle_in(&to).ok_or_else(none); }
-    let mut zip = Zip::open(game)?;
+    let zip = Zip::open(game)?;
     let programs: Vec<usize> = (0..zip.entries.len())
         .filter(|&i| { let n = &zip.entries[i].name; n.contains("Executables/") && is_program(n.rsplit('/').next().unwrap_or("")) })
         .collect();
@@ -73,7 +73,7 @@ pub fn artwork(game: &Path) -> Option<Vec<u8>> {
         if let Ok(d) = fs::read(PathBuf::from(p)) { return Some(d); }
     }
     if game.is_dir() { return ["iTunesArtwork", "../iTunesArtwork"].iter().find_map(|n| fs::read(bundle_in(game)?.join(n)).ok()); }
-    let mut zip = Zip::open(game).ok()?;
+    let zip = Zip::open(game).ok()?;
     let i = zip.find("iTunesArtwork")?;
     zip.read(i).ok()
 }

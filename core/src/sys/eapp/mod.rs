@@ -13,6 +13,7 @@ use std::time::Instant;
 use armv4t_emu::{reg, Cpu, Mode as ArmMode};
 
 mod local_time;
+pub mod file_map;
 mod gl_decode;
 mod hle_blit;
 mod live_gl;
@@ -86,6 +87,7 @@ const SAVE_DIR: &str = ".litewheel-saves";
 const RAW_PCM_PTR_FIELD: u32 = 0x1000;
 /// When a voice will have played out, as a frame number.
 const VOICE_END_FIELD: u32 = 0x108;
+const VOICE_REPEAT_FIELD: u32 = 0x38;
 const LEGACY_SAVE_DIRS: &[&str] = &[".fliwheel-saves", ".clicky-saves"];
 
 thread_local! {
@@ -1780,10 +1782,18 @@ impl Eapp {
         self.halted
     }
 
-    /// The game is steered by a finger resting on the wheel and refuses clicks
-    /// (Ms. PAC-MAN's tutorial: "Touch to control", "Don't press").
+    /// The game's id: the one its rules are keyed on, or its manifest's.
+    fn game_id(&self) -> String {
+        if is_scene_title(&self.metadata.title) { return self.metadata.title.clone(); }
+        manifest_guid(&self.metadata.bundle_dir).unwrap_or_default()
+    }
+
+    /// The game is steered by a finger resting on the wheel, not by clicks:
+    /// Ms. PAC-MAN's tutorial says so ("Touch to control", "Don't press"), and
+    /// fliwheel's game table lists the others (Bejeweled 1.0, Tetris 1.0,
+    /// LOST, Phase, Bomberman, Lode Runner, CSI Miami).
     pub fn steers_by_touch(&self) -> bool {
-        self.metadata.title == "14004"
+        matches!(self.game_id().as_str(), "14004" | "14005" | "14024" | "55555" | "66666" | "1B200" | "1D000" | "20000" | "20002" | "22014")
     }
 
     /// Frames the game has finished since it started.
@@ -3234,16 +3244,14 @@ impl Eapp {
     }
 
     fn retail_gl_default(&self) -> bool {
-        // Live GL with its span fast paths for the scene builds its rules
-        // were tuned on: on the Y2 it draws Zuma in 18 ms a frame. Its
-        // orientation and layer rules are keyed on those ids, so every other
-        // build (the purchased copies on a player) draws through the retail
-        // renderer, which needs no tuning: live GL left them flipped or black.
+        // Vortex (and its demo) alone has its long play on live GL. litewheel sent every
+        // scene build back there for speed, but live GL drew the text and
+        // tutorial panels of Hold'em, Zuma, Bejeweled and Cubis 2 upside down
+        // and left out background layers (fliwheel's comparison, 2026-12-08;
+        // Ms. PAC-MAN's blue panels here). PAC-MAN gains too: the battery's
+        // colour, and the row his sprites are read from.
         // `FLIWHEEL_EAPP_GL_MODEL=live|retail` overrides.
-        // PAC-MAN (AAAAA) and Ms. PAC-MAN (14004) are better there too: the
-        // battery's colour, her blue backgrounds, the row his sprites are read
-        // from, and half as much time again.
-        !is_scene_title(&self.metadata.title) || matches!(self.metadata.title.as_str(), "AAAAA" | "14004")
+        !matches!(self.game_id().as_str(), "12345" | "12346")
     }
 
     #[allow(dead_code)]
@@ -9376,10 +9384,8 @@ impl Eapp {
                     _ => 3,
                 };
                 self.audio_fields.insert((args[0], 0x3d), state);
-                if ordinal == 5 && self.uses_namco_voices() {
-                    self.audio_fields.remove(&(args[0], VOICE_END_FIELD));
-                }
-                if ordinal == 5 && (!self.has_title_sfx_path() || self.uses_namco_voices()) {
+                if ordinal == 5 {
+                    if let Some(end) = self.audio_fields.get_mut(&(args[0], VOICE_END_FIELD)) { *end = 0; }
                     self.queue_audio_event(AUDIO_EVENT_VOICE_STOP, args[0], None);
                 }
                 0
@@ -9421,10 +9427,10 @@ impl Eapp {
                 }
                 0
             }
-            16 if self.uses_namco_voices() => {
-                // Plays: 0 is "until stopped". PAC-MAN sets it before its
-                // sirens and nothing else.
-                self.audio_fields.insert((args[0], 0x2c), args[1]);
+            16 => {
+                // Descriptor +0x38: how often to play it, 0 for ever (the
+                // firmware's own field; PAC-MAN's sirens).
+                self.audio_fields.insert((args[0], VOICE_REPEAT_FIELD), args[1]);
                 0
             }
             0 => {
@@ -9565,10 +9571,6 @@ impl Eapp {
                 }
                 0
             }
-            2 if self.uses_namco_voices() => {
-                self.play_namco_voice(args[0]);
-                0
-            }
             2 => {
                 // WAV-backed titles configure a source with Audio:13/14/15
                 // and commit the trigger with Audio:2. The source handle is
@@ -9588,22 +9590,7 @@ impl Eapp {
                     if unbound && self.uses_raw_pcm_audio_source_abi() {
                         self.bind_raw_pcm_audio_source(args[0]);
                     }
-                    if let Some(source) = self.audio_handles.get(&args[0]).cloned() {
-                        if let Some(host_path) = source.host_path {
-                            let resource_index = if self.uses_mspacman_wav_audio_source_abi()
-                                || self.uses_holdem_blob_audio_source_abi()
-                            {
-                                source.table_base
-                            } else {
-                                source.slot_index
-                            };
-                            self.queue_audio_event(
-                                source.source_type,
-                                resource_index,
-                                Some(host_path),
-                            );
-                        }
-                    }
+                    self.play_voice(args[0]);
                 } else if !self.has_title_sfx_path() {
                     // Generic titles: `#2(source, ...)` plays the samples the
                     // source was given with `#7` (Peggle `#2(25, 1, 0x3fff)`).
@@ -9617,11 +9604,18 @@ impl Eapp {
                 .get(&(args[0], 0x04))
                 .copied()
                 .unwrap_or(0),
-            39 if self.uses_namco_voices() => {
+            // Played once: until the samples run out, or #5. Otherwise the
+            // state byte as the game left it.
+            39 if self.audio_fields.contains_key(&(args[0], VOICE_END_FIELD)) || self.uses_namco_voices() => {
                 u32::from(self.audio_fields.get(&(args[0], VOICE_END_FIELD)).is_some_and(|&end| (self.frame_counter as u32) < end))
             }
             39 => u32::from(self.audio_fields.get(&(args[0], 0x3d)) == Some(&1)),
             1 => {
+                // Freeing a sound stops it, or a repeating one would outlive
+                // whatever owned it.
+                if self.audio_fields.get(&(args[0], VOICE_END_FIELD)).is_some_and(|&end| (self.frame_counter as u32) < end) {
+                    self.queue_audio_event(AUDIO_EVENT_VOICE_STOP, args[0], None);
+                }
                 let removed = self.audio_handles.remove(&args[0]);
                 self.audio_fields.retain(|(handle, _), _| *handle != args[0]);
                 if fliwheel_var_os("AUDIO_TRACE").is_some() {
@@ -12615,6 +12609,9 @@ impl Eapp {
     /// Read `len` bytes of guest memory. Returns None on any unmapped byte so
     /// callers can log+skip malformed pointers without panicking.
     fn read_guest_bytes(&mut self, addr: u32, len: usize) -> Option<Vec<u8>> {
+        if let Some(bytes) = Memory::slice(&self.bus, addr, len) {
+            return Some(bytes.to_vec());
+        }
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
             out.push(self.bus.r8(addr.wrapping_add(i as u32)).ok()?);
@@ -12706,6 +12703,10 @@ impl Eapp {
     }
 
     fn write_guest_bytes(&mut self, addr: u32, bytes: &[u8]) -> bool {
+        if let Some(to) = self.bus.slice_mut(addr, bytes.len()) {
+            to.copy_from_slice(bytes);
+            return true;
+        }
         for (i, &b) in bytes.iter().enumerate() {
             if self.bus.w8(addr.wrapping_add(i as u32), b).is_err() {
                 return false;
@@ -12728,6 +12729,9 @@ impl Eapp {
                 self.audio_last_registration =
                     Some((self.cpu.reg_get(mode, 0), self.cpu.reg_get(mode, 1)));
             }
+            // With RetailOS's file service Tetris fills its own buffers and
+            // plays them with Audio:2 like any other game.
+            0x1800_3eb8 if self.retail_async_enabled() => {}
             0x1800_3eb8 => {
                 // This wrapper is the guest's resource-indexed consumer. It
                 // invokes Audio:13/14/15/2 as one logical sound trigger; queue
@@ -13084,21 +13088,27 @@ impl Eapp {
     }
 
     /// PAC-MAN and Ms. PAC-MAN share one sound layer: a source per effect,
-    /// played with #2, stopped with #5, repeated with #16.
+    /// asked with #39 before any has played.
     fn uses_namco_voices(&self) -> bool {
         self.uses_pacman_wav_audio_source_abi() || self.uses_mspacman_wav_audio_source_abi()
     }
 
-    fn play_namco_voice(&mut self, handle: u32) {
+    /// Start a source's sound, under its handle: at its volume (#13) and
+    /// pitch (#15), again and again when #16 says so.
+    fn play_voice(&mut self, handle: u32) {
         let Some(path) = self.audio_handles.get(&handle).and_then(|s| s.host_path.clone()) else { return };
         let field = |s: &Self, off: u32| s.audio_fields.get(&(handle, off)).copied();
         let rate = field(self, 0x20).map_or(1.0, pcm_pitch_rate);
         let volume = field(self, 0x1c).map_or(0x7fff, |v| v.min(0x7fff)) as f32 / 32767.0;
-        let repeat = field(self, 0x2c) == Some(0);
-        let bytes_a_second = field(self, 0x10).unwrap_or(44_100) * field(self, 0x14).unwrap_or(1).max(1) * (field(self, 0x18).unwrap_or(16) / 8).max(1);
-        let frames = (u64::from(field(self, 0x08).unwrap_or(0)) * 30).div_ceil(u64::from(bytes_a_second.max(1))) as u32;
-        let end = if repeat { u32::MAX } else { (self.frame_counter as u32).saturating_add(frames) };
-        self.audio_fields.insert((handle, VOICE_END_FIELD), end);
+        let repeat = field(self, VOICE_REPEAT_FIELD) == Some(0);
+        let bytes_a_second = |s: &Self| -> f32 { field(s, 0x10).unwrap_or(44_100) as f32 * rate * field(s, 0x14).unwrap_or(1).max(1) as f32 * (field(s, 0x18).unwrap_or(16) / 8).max(1) as f32 };
+        let frames = (field(self, 0x08).unwrap_or(0) as f32 * 30.0 / bytes_a_second(self).max(1.0)).ceil() as u32;
+        if repeat || frames > 0 {
+            let end = if repeat { u32::MAX } else { (self.frame_counter as u32).saturating_add(frames) };
+            self.audio_fields.insert((handle, VOICE_END_FIELD), end);
+        } else {
+            self.audio_fields.remove(&(handle, VOICE_END_FIELD));
+        }
         self.queue_audio_event_with(AUDIO_EVENT_VOICE, handle, Some(path), rate, volume);
         if let (true, Ok(mut queue)) = (repeat, self.audio_events.lock()) {
             if let Some(event) = queue.back_mut() { event.repeat = true; }
@@ -15071,7 +15081,31 @@ fn ranges_overlap(access_start: u32, access_len: u32, watch_start: u32, watch_en
     access_start < watch_end && watch_start < access_end
 }
 
+impl EappBus {
+    /// As `Memory::slice`, to write: the recompiler is told.
+    fn slice_mut(&mut self, at: u32, len: usize) -> Option<&mut [u8]> {
+        if self.watch.is_some() || self.watch_read_remaining != 0 { return None; }
+        let inside = |base: u32, size: usize| { let off = at.wrapping_sub(base) as usize; (off < size && len <= size - off).then_some(off) };
+        // in the order the single writes look
+        let (ram, off) = if let Some(off) = inside(FILE_VMA_BASE, self.image_len as usize) { (&mut self.image, off) }
+            else if at.wrapping_sub(FILE_VMA_BASE) < self.image_len { return None }
+            else if let Some(off) = inside(WORK_RAM_BASE, WORK_RAM_SIZE) { (&mut self.work_ram, off) }
+            else if let Some(off) = inside(GAME_HEAP_BASE, GAME_HEAP_SIZE) { (&mut self.game_heap, off) }
+            else { return None };
+        self.notes.write_all(at, len as u32);
+        ram.get_mut(off, len)
+    }
+}
+
 impl Memory for EappBus {
+    fn slice(&self, at: u32, len: usize) -> Option<&[u8]> {
+        if self.watch.is_some() || self.watch_read_remaining != 0 { return None; }
+        let inside = |base: u32, size: usize| { let off = at.wrapping_sub(base) as usize; (off < size && len <= size - off).then_some(off) };
+        if at.wrapping_sub(FILE_VMA_BASE) < self.image_len { return self.image.get(inside(FILE_VMA_BASE, self.image_len as usize)?, len); }
+        if let Some(off) = inside(WORK_RAM_BASE, WORK_RAM_SIZE) { return self.work_ram.get(off, len); }
+        self.game_heap.get(inside(GAME_HEAP_BASE, GAME_HEAP_SIZE)?, len)
+    }
+
     #[inline]
     fn r32(&mut self, offset: u32) -> MemResult<u32> {
         match offset {

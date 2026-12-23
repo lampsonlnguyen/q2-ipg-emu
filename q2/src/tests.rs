@@ -50,13 +50,69 @@ fn a_name_that_climbs_out_is_refused() {
     assert!(!d.join("out.txt").exists() && !d.join("cache/out.txt").exists());
 }
 #[test]
+fn compressed_files_of_every_kind_unpack() {
+    let d = temp("deflate");
+    let p = d.join("Game.ipg");
+    // text, noise, runs, short and long codes, several windows' worth, stored blocks
+    let script = "import random, sys, zipfile, zlib
+random.seed(5); z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED); o = sys.argv[2]
+kinds = {'text': b' '.join(random.choice([b'maze', b'ghost', b'pellet', b'fruit', b'wheel']) for _ in range(200000)), 'noise': random.randbytes(700000), 'runs': b'a' * 900000 + b'bc' * 90000 + b'x',
+         'skew': bytes(min(255, int(random.expovariate(.02))) for _ in range(600000)), 'one': b'q', 'none': b'', 'far': (lambda b: b + bytes(30000) + b)(random.randbytes(2000)), 'eapp': b'eapp'}
+for n, data in kinds.items():
+    for level in (0, 1, 6, 9):
+        name = 'Executables/a.bin' if n == 'eapp' and level == 0 else f'{n}{level}.dat'
+        z.writestr(name, data, compresslevel=level); open(f'{o}/{n}{level}.want', 'wb').write(data)
+";
+    let want = temp("deflate-want");
+    let ok = std::process::Command::new("python3").args(["-I", "-c", script]).arg(&p).arg(&want).status();
+    if !ok.is_ok_and(|s| s.success()) { return; }
+    let b = library::prepare(&p, &temp("deflate-cache")).unwrap();
+    let mut n = 0;
+    for e in std::fs::read_dir(&want).unwrap().flatten() {
+        let name = e.file_name().into_string().unwrap().replace(".want", ".dat");
+        if name == "eapp0.dat" { continue; }
+        assert!(std::fs::read(b.join(&name)).unwrap() == std::fs::read(e.path()).unwrap(), "{name}");
+        n += 1;
+    }
+    assert_eq!(n, 31);
+    // any damage is noticed, not passed on
+    let good = std::fs::read(&p).unwrap();
+    let mut x = 9u32;
+    for round in 0..40 {
+        let mut bad = good.clone();
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        let at = 60 + x as usize % 300_000;
+        bad[at] ^= 1 << (x >> 28 & 7);
+        let q = d.join("Bad.ipg");
+        std::fs::write(&q, bad).unwrap();
+        let z = zip::Zip::open(&q).unwrap();
+        for i in 0..z.entries.len() {
+            if let Ok(data) = z.read(i) {
+                let w = want.join(z.entries[i].name.replace(".dat", ".want"));
+                if w.exists() { assert!(data == std::fs::read(w).unwrap(), "round {round}"); }
+            }
+        }
+    }
+}
+#[test]
 fn damaged_input_never_panics() {
     let mut x = 1u32;
     for n in 0..4000 {
         let data: Vec<u8> = (0..n % 90).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();
-        let _ = zip::inflate(&data, 5000);
+        let mut n = 0;
+        let _ = zip::inflate(&data, &mut |p| { n += p.len(); if n > 1 << 20 { Err(std::io::ErrorKind::Other.into()) } else { Ok(()) } });
     }
 }
+#[test]
+fn the_canvas_is_turned_onto_the_panel() {
+    let canvas: Vec<u32> = (0..W * H).map(|i| i as u32).collect();
+    let stride = H + 16;
+    let mut panel = vec![7u32; (W - 1) * stride + H];
+    crate::q2::turn(&canvas, &mut panel, stride);
+    for x in 0..W { for i in 0..H { assert_eq!(panel[x * stride + i], canvas[(H - 1 - i) * W + x] | 0xff00_0000); } }
+    assert_eq!(panel[H], 7);
+}
+
 #[test]
 fn picture_sizes() {
     let frame = vec![0x123456; GAME_W * GAME_H];

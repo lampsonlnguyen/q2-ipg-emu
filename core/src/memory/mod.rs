@@ -24,6 +24,10 @@ pub trait Memory {
         self.r32(offset)
     }
 
+    /// `len` plain bytes of memory in one piece; None where they aren't (a
+    /// device, a gap, or someone watching the reads).
+    fn slice(&self, _offset: u32, _len: usize) -> Option<&[u8]> { None }
+
     /// Read a 8 bit value at a given offset
     fn r8(&mut self, offset: u32) -> MemResult<u8> {
         if offset & 0x3 != 0 {

@@ -71,11 +71,8 @@ impl Fb {
     }
     pub fn show(&mut self, c: &Canvas) {
         let to = if self.pan { if self.shown == 0 { W as u32 } else { 0 } } else { self.shown };
-        for x in 0..W {
-            // one panel row per canvas column; the top byte is alpha and 0 shows black
-            let row = unsafe { std::slice::from_raw_parts_mut(self.mem.add((to as usize + x) * self.stride), H) };
-            for (i, out) in row.iter_mut().enumerate() { *out = c.px[(H - 1 - i) * W + x] | 0xff00_0000; }
-        }
+        let panel = unsafe { std::slice::from_raw_parts_mut(self.mem.add(to as usize * self.stride), (W - 1) * self.stride + H) };
+        turn(&c.px, panel, self.stride);
         if self.pan && !self.flip(to) { self.pan = false; }
     }
     fn flip(&mut self, to: u32) -> bool {
@@ -86,6 +83,20 @@ impl Fb {
     }
 }
 impl Drop for Fb { fn drop(&mut self) { let first = self.first; if self.shown != first { self.flip(first); } } }
+
+/// The canvas onto the portrait panel: one panel row per canvas column, from
+/// the bottom up. The top byte is alpha, and 0 shows black. Eight canvas rows
+/// at a time, so each stays in the cache for all the columns read from it.
+pub fn turn(canvas: &[u32], panel: &mut [u32], stride: usize) {
+    for band in (0..H).step_by(8) {
+        let rows = (H - band).min(8);
+        let from: [&[u32]; 8] = std::array::from_fn(|i| &canvas[(H - 1 - band - i.min(rows - 1)) * W..][..W]);
+        for x in 0..W {
+            let out = &mut panel[x * stride + band..][..rows];
+            for (out, row) in out.iter_mut().zip(&from) { *out = row[x] | 0xff00_0000; }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event { Key(u32, bool), Wheel(i32), Down(i32, i32), Move(i32, i32), Up(i32, i32) }

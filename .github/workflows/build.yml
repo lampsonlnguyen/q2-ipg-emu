@@ -73,7 +73,7 @@ jobs:
       - name: Hear the Demo through the whole app, with the Q2's own alsa-lib
         run: |
           Q="qemu-mipsel -cpu P5600 -L $HOME/.cache/q2/sysroot dist/.ipg-emu/q2-ipg-emu"
-          if { python3 tools/sound-test.py /tmp/demo/Demo.ipg /tmp/demo.wav 24 --keys "4:218 15:218 19:218" -- $Q && python3 tools/check-demo-sound.py /tmp/demo.wav; } > /tmp/sound.log 2>&1; then
+          if { python3 tools/sound-test.py /tmp/demo/Demo.ipg /tmp/demo.wav 28 --keys "4:218 13:218 16:218 19:223 23:222" -- $Q && python3 tools/check-demo-sound.py /tmp/demo.wav; } > /tmp/sound.log 2>&1; then
             tail -1 /tmp/sound.log | sed 's/^/::notice::Demo on emulated MIPS: /'
           else
             cat /tmp/sound.log; echo "::error::$(tail -c 2500 /tmp/sound.log | tr '\n' ' ')"; exit 1

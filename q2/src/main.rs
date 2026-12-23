@@ -153,12 +153,14 @@ impl App {
                 match e {
                     Event::Wheel(n) => s.turn(n),
                     Event::Key(CENTRE, d) => s.key(EappKey::Action, d),
-                    Event::Key(k @ (RETURN | PLAY | PREV | NEXT), d) => {
+                    // always Menu, also where the wheel is only touched: games pause with it
+                    Event::Key(RETURN, d) => s.key(EappKey::Menu, d),
+                    Event::Key(k @ (PLAY | PREV | NEXT), d) => {
                         held.retain(|&h| h != k);
                         if d { held.push(k); }
                         if opt.touch { // the button's side of the wheel, touched but not clicked
-                            s.finger(held.last().map(|&k| match k { NEXT => 0, RETURN => 64, PREV => 128, _ => 192 }));
-                        } else { s.key(match k { RETURN => EappKey::Menu, PLAY => EappKey::Down, PREV => EappKey::Left, _ => EappKey::Right }, d); }
+                            s.finger(held.last().map(|&k| match k { NEXT => 0, PREV => 128, _ => 192 }));
+                        } else { s.key(match k { PLAY => EappKey::Down, PREV => EappKey::Left, _ => EappKey::Right }, d); }
                     }
                     Event::Down(x, y) => { touch = Some((x, y, false)); if opt.touch { if let Some(a) = angle(x, y) { s.finger(Some(a)); touch = Some((x, y, true)); } } }
                     Event::Move(x, y) => if let Some((x0, y0, _)) = touch {

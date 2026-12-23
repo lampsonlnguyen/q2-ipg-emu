@@ -2,7 +2,7 @@
 
 An emulator for iPod click-wheel games on the Shanling Q2 running [Q2 Pod](https://github.com/DiamondBond/q2-pod). It runs the original game program, so a game plays as it was made. You supply your own games; none are included.
 
-> **Status: complete but untested on hardware.** The app, the ARM-to-MIPS recompiler and the sound code pass their tests on a computer and on emulated MIPS. It has not run on a real Q2, so its speed there is unknown. Pac-Man and Ms. Pac-Man have been played in it on a computer, with sound and saves; other games may need work.
+> **Status: works on a computer, untested on hardware.** Pac-Man and Ms. Pac-Man have been played through the whole app with sound and saves, and the Q2 build passes its tests on emulated MIPS. It has not run on a real Q2, so its speed there is unknown. For the other games it uses the settings [fliwheel](https://github.com/xXJSONDeruloXx/fliwheel) reached real play with in all 63 it tested; they have not been tried in this app.
 
 ## Install
 
@@ -32,7 +32,7 @@ Options, while playing:
 
 - **Sound:** the game's (your music pauses and carries on when you leave), or your music. Needs Q2 Pod's `audio2`. If a game is silent, `Demo.ipg` (in the build's download) tells whether it is the game or the output: it plays a note every two seconds, and a higher one for Centre.
 - **Picture:** original size, or filling the width.
-- **Wheel:** *turn and click* for most games. *Touch* is for games that read where the finger rests on the wheel: a finger on the screen, or a held side button, then counts as touching that part of the wheel. Kept for each game.
+- **Wheel:** *turn and click* for most games. *Touch* is for games that read where the finger rests on the wheel: a finger on the screen, or Play, Previous or Next held, then counts as touching that part of the wheel. Games known to need it start with it (Ms. Pac-Man, Bejeweled, Tetris, LOST, Phase, Bomberman, Lode Runner, CSI Miami). Return is Menu either way. Kept for each game.
 
 Everything the app writes is in `.emuhub/q2-ipg-emu/`: `Saves/`, `Games/` (each game's wheel setting), `Covers/` and `Unpacked/` (both can be deleted; they are made again), and `q2-ipg-emu.log` with the run before beside it.
 
@@ -55,10 +55,11 @@ It runs without a speed limit and prints frames and ARM instructions a second. P
 - `vendor/faad2/` (AAC) and `vendor/stb/` (pictures).
 - `homebrew/`: small original programs in the iPod's format, for testing without a game.
 
-Changes to the core for the Q2: 32-bit atomics (MIPS32 has no 64-bit ones), memory claimed only as a game uses it (it filled 128 MB at the start, all the Q2 has), no outside crates, a screen drawn straight to the display no longer stays on its first frame, Thumb entry points, and the FairPlay, tracing and remote-control modules left out.
+Changes to the core for the Q2: shapes are filled along rows in whole numbers instead of with divisions for each pixel; game files are mapped from the card, not copied; textures a game deletes are freed; every sound has its volume, pitch and repeats, and can be stopped; a game is told it is being closed, so it saves. Also 32-bit atomics (MIPS32 has no 64-bit ones), memory claimed only as a game uses it (it filled 128 MB at the start, all the Q2 has), no outside crates, a screen drawn straight to the display no longer stays on its first frame, Thumb entry points, and the FairPlay, tracing and remote-control modules left out.
 
 ## Tests
 
+- 1,500 random shapes, textures and blends drawn against a plain per-pixel renderer (`GL_SEEDS=20000` for more).
 - Random ARM and Thumb programs run in the interpreter and, recompiled, in a small MIPS simulator; registers, flags, memory and instruction counts must match (`A2M_SEEDS=60000 cargo test --release -p a2m --features sim`).
 - CI runs the `homebrew/` programs on emulated MIPS with and without the recompiler; every picture must be the same.
 - `tools/sound-test.py` runs the whole app with a stand-in for Q2 Pod's sound hand-over and records what reaches the headphone output. CI does it with the Q2 build and the Q2's own alsa-lib, and checks the Demo's notes.

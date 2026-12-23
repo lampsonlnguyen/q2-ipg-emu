@@ -28,6 +28,7 @@
 //! It is enabled per title with `FLIWHEEL_EAPP_ASYNC_MODEL=retail|legacy`; the
 //! default list is in [`Eapp::retail_async_default`].
 
+use super::file_map::FileBytes;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -69,7 +70,7 @@ const STORE_REFUSED: u32 = 8;
 
 #[derive(Debug)]
 struct OpenFile {
-    bytes: Vec<u8>,
+    bytes: FileBytes,
     position: usize,
     path: PathBuf,
     name: String,
@@ -88,6 +89,8 @@ struct StoreEntry {
 #[derive(Debug, Default)]
 pub(super) struct RetailAsyncIo {
     files: Vec<OpenFile>,
+    /// The bundle's files opened so far, shared by every open.
+    mapped: HashMap<PathBuf, FileBytes>,
     handle_by_object: HashMap<u32, u32>,
     store: Vec<StoreEntry>,
     /// Lower-cased file name -> host path, for every file under the bundle.
@@ -133,14 +136,12 @@ fn is_save_name(name: &str) -> bool {
 
 impl Eapp {
     pub(super) fn retail_async_default(&self) -> bool {
-        // Our completion paths for the scene builds they were tuned on, except
-        // where the RetailOS model gets further at the same speed (50M-cycle
-        // runs): musika past its logo, Royal Solitaire and Mini Golf to their
-        // menus, Mahjong past the EA splash. Every other build gets the
-        // RetailOS model: our paths crash the Y2's purchased Bejeweled, Zuma,
-        // UNO and Block Breaker. `FLIWHEEL_EAPP_ASYNC_MODEL` overrides.
-        !super::is_scene_title(&self.metadata.title)
-            || matches!(self.metadata.title.as_str(), "1C300" | "50514" | "77777" | "88888")
+        // The games that were played through on the older completion paths
+        // keep them; every other one gets RetailOS's own contract. (litewheel
+        // also kept Tetris, LOST, the Sims, SAT Prep, iQuiz and Sudoku on the
+        // old paths, where fliwheel measured them stopping at a splash or
+        // title.) `FLIWHEEL_EAPP_ASYNC_MODEL` overrides.
+        !matches!(self.metadata.title.as_str(), "AAAAA" | "14004" | "55555" | "44444" | "99999" | "12345" | "33333")
     }
 
     #[allow(dead_code)]
@@ -234,13 +235,21 @@ impl Eapp {
         self.retail_index().get(&leaf).cloned()
     }
 
+    /// A file of the bundle, which never changes.
+    fn retail_map(&mut self, path: &std::path::Path) -> Option<FileBytes> {
+        if let Some(f) = self.retail_io.mapped.get(path) { return Some(f.clone()); }
+        let f = FileBytes::open(path)?;
+        self.retail_io.mapped.insert(path.to_path_buf(), f.clone());
+        Some(f)
+    }
+
     /// A `\name` the bundle has no file for may live in one of its hash packs
     /// (UNO's `font2.bin` holds `\fontMenuWestern.table` and five more): a
     /// u32 count, then sorted (hash, offset) pairs, the hash being
     /// `h = h * 31 + byte` over the whole name with `/` read as `\` (the
     /// game's own lookup at UNO `0x18047100`). An entry runs to the next
     /// offset.
-    fn retail_pack_entry(&mut self, name: &str) -> Option<(PathBuf, Vec<u8>)> {
+    fn retail_pack_entry(&mut self, name: &str) -> Option<(PathBuf, FileBytes)> {
         if !name.starts_with('\\') && !name.starts_with('/') {
             return None;
         }
@@ -256,7 +265,7 @@ impl Eapp {
             .collect();
         packs.sort();
         for pack in packs {
-            let Ok(data) = fs::read(&pack) else { continue };
+            let Some(data) = self.retail_map(&pack) else { continue };
             let u32_at = |o: usize| data.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             let Some(count) = u32_at(0) else { continue };
             let count = count as usize;
@@ -274,7 +283,7 @@ impl Eapp {
             let Some(&(_, start)) = entries.iter().find(|(h, _)| *h == hash) else { continue };
             let end = entries.iter().map(|&(_, o)| o).filter(|&o| o > start).min().unwrap_or(data.len());
             info!(target: "EAPP_IMPORT", "retail open {:?} from pack {} at {:#x}+{:#x}", name, pack.display(), start, end - start);
-            return Some((pack, data[start..end].to_vec()));
+            return Some((pack, data.part(start..end.max(start))));
         }
         None
     }
@@ -381,10 +390,10 @@ impl Eapp {
         let Some(file) = self.retail_file(handle) else { return 0 };
         let start = file.position.min(file.bytes.len());
         let count = (length as usize).min(file.bytes.len() - start);
-        let chunk = file.bytes[start..start + count].to_vec();
+        let (whole, path) = (file.bytes.clone(), file.path.clone());
+        let chunk = &whole[start..start + count];
         file.position = start + count;
-        let path = file.path.clone();
-        if count > 0 && self.write_guest_bytes(buffer, &chunk) {
+        if count > 0 && self.write_guest_bytes(buffer, chunk) {
             self.staged_file_generation = self.staged_file_generation.wrapping_add(1);
             self.staged_files.insert(
                 buffer,
@@ -412,16 +421,17 @@ impl Eapp {
         let Some(file) = self.retail_file(handle) else { return 0 };
         if !file.written {
             file.written = true;
-            file.bytes.truncate(file.position);
+            let at = file.position;
+            file.bytes.to_mut().truncate(at);
             file.path = save_path;
         }
         let end = file.position + data.len();
         if end > file.bytes.len() {
-            file.bytes.resize(end, 0);
+            file.bytes.to_mut().resize(end, 0);
         }
-        file.bytes[file.position..end].copy_from_slice(&data);
+        file.bytes.to_mut()[file.position..end].copy_from_slice(&data);
         file.position = end;
-        let (path, bytes) = (file.path.clone(), file.bytes.clone());
+        let (path, bytes) = (file.path.clone(), file.bytes.to_vec());
         match self.retail_save_write(&path, &bytes) {
             Ok(()) => length,
             Err(err) => {
@@ -450,7 +460,7 @@ impl Eapp {
         };
         let handle = match host {
             Some(path) => {
-                let bytes = fs::read(&path).unwrap_or_default();
+                let bytes = if user { FileBytes::Own(fs::read(&path).unwrap_or_default()) } else { self.retail_map(&path).unwrap_or(FileBytes::Own(Vec::new())) };
                 if !user && !path.is_file() {
                     0
                 } else {

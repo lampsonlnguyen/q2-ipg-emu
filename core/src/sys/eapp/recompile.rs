@@ -85,13 +85,18 @@ const MARKS_FROM: u32 = 0x1_0000;
 #[derive(Debug)]
 pub(super) struct Notes {
     marks: Vec<bool>,
-    writes: Vec<(u32, u8)>,
+    writes: Vec<(u32, u32)>,
     pub dma: Option<u32>,
 }
 impl Notes {
     #[inline(always)]
-    pub fn write(&mut self, at: u32, bytes: u8) {
+    pub fn write(&mut self, at: u32, bytes: u32) {
         if let Some(true) = self.marks.get((at >> 12).wrapping_sub(MARKS_FROM) as usize) { if self.writes.len() < 4096 { self.writes.push((at, bytes)); } }
+    }
+    /// A longer run, page by page.
+    pub fn write_all(&mut self, mut at: u32, bytes: u32) {
+        let end = at.saturating_add(bytes);
+        while at < end { let n = (PAGE - at % PAGE).min(end - at); self.write(at, n); at += n; }
     }
 }
 
@@ -156,7 +161,7 @@ impl Recompiler {
     fn catch_up(&mut self, bus: &mut EappBus) {
         if !bus.notes.writes.is_empty() {
             let full = bus.notes.writes.len() >= 4096;
-            let hit = full || bus.notes.writes.iter().any(|&(at, n)| self.jit.is_code(at, n as u32));
+            let hit = full || bus.notes.writes.iter().any(|&(at, n)| self.jit.is_code(at, n));
             bus.notes.writes.clear();
             if hit { self.jit.forget(); self.marked = u64::MAX; }
         }

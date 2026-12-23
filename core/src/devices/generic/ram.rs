@@ -35,6 +35,9 @@ impl Ram {
         self.mem.as_ptr()
     }
 
+    pub fn get(&self, offset: usize, len: usize) -> Option<&[u8]> { self.mem.get(offset..offset.checked_add(len)?) }
+    pub fn get_mut(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> { self.mem.get_mut(offset..offset.checked_add(len)?) }
+
     pub fn bulk_write(&mut self, offset: u32, data: &[u8]) {
         let offset = offset as usize;
         self.mem[offset..offset + data.len()].copy_from_slice(data);

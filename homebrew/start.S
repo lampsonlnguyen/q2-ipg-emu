@@ -21,13 +21,13 @@ audio:                              /* numbered services: a jump each, then a sl
     .ascii "Audio"
     .zero 0x20 - 5
     .zero 0x10
-    .word 13
+    .word 17
     .word sentinel
 audio_stub:
-    .rept 13
-    ldr pc, [pc, #(13 * 4 - 8)]
+    .rept 17
+    ldr pc, [pc, #(17 * 4 - 8)]
     .endr
-    .zero 13 * 4
+    .zero 17 * 4
 sentinel:
     .ascii "$$$$ a^n + b^n = c^n | n>2 $$$$"
     .zero 0x40 - 31
@@ -40,7 +40,9 @@ input_poll:                         /* the host looks at r4 and r5: give it noth
     bl input_stub
     pop {r4, r5, r6, pc}
 
-    .globl audio_new, audio_play, audio_data, audio_bytes, audio_rate, audio_channels, audio_bits
+    .globl audio_stop, audio_repeat, audio_new, audio_play, audio_data, audio_bytes, audio_rate, audio_channels, audio_bits
+audio_stop: b audio_stub + 5 * 4
+audio_repeat: b audio_stub + 16 * 4 /* plays, 0 for ever */
 audio_new: b audio_stub             /* (1, slot, 0, 0): a source */
 audio_play: b audio_stub + 2 * 4
 audio_data: b audio_stub + 7 * 4
