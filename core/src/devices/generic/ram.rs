@@ -31,6 +31,10 @@ impl Ram {
         Ram { mem: vec![0; size] }
     }
 
+    pub fn as_ptr(&self) -> *const u8 {
+        self.mem.as_ptr()
+    }
+
     pub fn bulk_write(&mut self, offset: u32, data: &[u8]) {
         let offset = offset as usize;
         self.mem[offset..offset + data.len()].copy_from_slice(data);

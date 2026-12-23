@@ -14,7 +14,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang lld llvm zip unzip python3 python3-pil file curl squashfs-tools qemu-user
       - run: rustup toolchain install 1.97.0 --profile minimal -c rust-src && rustup default 1.97.0
       - name: Tests
-        run: cargo test --release --workspace
+        run: |
+          cargo test --release --workspace
+          A2M_SEEDS=4000 cargo test --release -p a2m --features sim
       - name: Q2 V1.36 sysroot
         run: |
           set -euo pipefail
@@ -48,12 +50,26 @@ jobs:
           grep -q nan2008 /tmp/flags
           readelf -d dist/.ipg-emu/q2-ipg-emu | grep NEEDED
           unzip -l dist/q2-ipg-emu.zip
-      - name: Run the ARM test program on emulated MIPS
+      - name: Run the ARM test programs on emulated MIPS, interpreted and recompiled
         run: |
           sh homebrew/build.sh /tmp/demo
-          qemu-mipsel -cpu P5600 -L "$HOME/.cache/q2/sysroot" dist/.ipg-emu/q2-ipg-emu --bench /tmp/demo/Demo.ipg 20 /tmp/demo/q2.ppm > /tmp/run.log 2>&1 || { cat /tmp/run.log; echo "::error::$(tail -c 1500 /tmp/run.log | tr '\n' ' ')"; exit 1; }
-          echo "::notice::$(tail -1 /tmp/run.log)"
-          python3 -c "from PIL import Image; im = Image.open('/tmp/demo/q2.ppm'); assert im.size == (320, 240) and len(im.getcolors(99999)) > 100"
+          cat > /tmp/check.sh <<'X'
+          set -eu
+          run() { qemu-mipsel -cpu P5600 -L "$HOME/.cache/q2/sysroot" "$@"; }
+          app=dist/.ipg-emu/q2-ipg-emu
+          for g in Demo Work WorkThumb; do
+            run -E LITEWHEEL_JIT=0 $app --trace /tmp/demo/$g 8 > /tmp/a.txt
+            run $app --trace /tmp/demo/$g 8 > /tmp/b.txt
+            test "$(wc -l < /tmp/a.txt)" = 8
+            cmp /tmp/a.txt /tmp/b.txt
+            echo "$g: same pictures. $(run -E LITEWHEEL_JIT=0 $app --bench /tmp/demo/$g 10) // $(run $app --bench /tmp/demo/$g 10)"
+          done
+          X
+          if sh /tmp/check.sh > /tmp/run.log 2>&1; then
+            while read -r line; do echo "::notice::$line"; done < /tmp/run.log
+          else
+            cat /tmp/run.log; echo "::error::$(tail -c 2500 /tmp/run.log | tr '\n' ' ')"; exit 1
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: q2-ipg-emu-card-app

@@ -28,3 +28,13 @@ input_poll:                         /* the host looks at r4 and r5: give it noth
     mov r5, #0
     bl input_stub
     pop {r4, r5, r6, pc}
+
+    .weak __aeabi_lmul
+__aeabi_lmul:                       /* 64-bit multiply, for Thumb code */
+    push {r4, lr}
+    umull r4, lr, r0, r2
+    mla lr, r0, r3, lr
+    mla r1, r2, r1, lr
+    mov r0, r4
+    pop {r4, lr}
+    bx lr

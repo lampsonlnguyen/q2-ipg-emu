@@ -17,6 +17,7 @@ mod gl_decode;
 mod hle_blit;
 mod live_gl;
 mod rasterizer;
+mod recompile;
 mod retail_files;
 mod save_store;
 mod music;
@@ -294,6 +295,8 @@ const HW_STUB_SIZE: usize = 0x400_0000; // 64 MiB - covers entire 0x14000000..0x
 
 /// PopCap engine DMA framebuffer base — the engine writes RGB565 pixels
 /// directly into this region for display via hardware DMA transfer.
+/// Steps between looks at the display buffer inside a frame.
+const DMA_POLL_STEPS: u64 = 2_000_000;
 const DMA_FB_BASE: u32 = 0x1402_0000;
 const DMA_FB_SIZE: usize = 320 * 240 * 2; // 153,600 bytes for 320×240 RGB565
 
@@ -820,6 +823,7 @@ pub struct Eapp {
     imports: Vec<BoundImport>,
     trampoline_to_import: HashMap<u32, usize>,
     trampoline_span: u32,
+    recompiler: Option<recompile::Recompiler>,
     /// Imports already reported once, by index into `imports`.
     reported_imports: Vec<bool>,
     logged_imports: HashSet<(String, u32)>,
@@ -1185,6 +1189,7 @@ struct EappBus {
     watch_source_dump_dir: Option<PathBuf>,
     watch_source_dumped: bool,
     /// Track range of DMA FB writes
+    notes: recompile::Notes,
     hw_fb_write_count: usize,
     hw_fb_write_min: u32,
     hw_fb_write_max: u32,
@@ -1326,8 +1331,10 @@ impl Eapp {
         let controls = make_controls(Arc::clone(&input_state));
 
         let mut cpu = Cpu::new();
-        cpu.reg_set(ArmMode::User, reg::PC, image.header.entry_addr);
-        cpu.reg_set(ArmMode::User, reg::CPSR, 0xd3);
+        // Bit 0 of a vector asks for Thumb, here as for the frame vector.
+        let entry = image.header.entry_addr;
+        cpu.reg_set(ArmMode::User, reg::PC, entry & !1);
+        cpu.reg_set(ArmMode::User, reg::CPSR, 0xd3 | (entry & 1) << 5);
         cpu.reg_set(ArmMode::Supervisor, reg::SP, STACK_TOP);
         cpu.reg_set(ArmMode::User, reg::LR, BOOTSTRAP_RETURN_PC);
 
@@ -1396,7 +1403,8 @@ impl Eapp {
                 image_len: mapped_image_len as u32,
                 work_ram,
                 game_heap,
-                dma_framebuf: Ram::new(320 * 240 * 2), // RGB565 320×240
+                dma_framebuf: Ram::new(recompile::DMA_RAM), // RGB565 320×240, in whole pages
+                notes: Default::default(),
                 zero_unmapped_reads,
                 zero_unmapped_writes,
                 uncached_sdram_alias: fliwheel_var_os("EAPP_UNCACHED_ALIAS").is_some(),
@@ -1571,7 +1579,9 @@ impl Eapp {
             is_holdem,
             is_popcap,
             string_trace_enabled,
+            recompiler: None,
         };
+        eapp.recompiler = recompile::Recompiler::new(&eapp.bus);
         let preload_manifest = fliwheel_var_os("GL_PRELOAD_MANIFEST")
             .map(|value| value.to_string_lossy() == "1" || value.to_string_lossy() == "true")
             .unwrap_or(false);
@@ -1889,6 +1899,11 @@ impl Eapp {
         // Overlay DMA into live_gl and complete frame
         let completed = if let Some(lg) = self.live_gl.as_mut() {
             lg.begin_frame();
+            if lg.draws.is_empty() {
+                // Nothing of this frame's to lay over the buffer: without this
+                // the last frame, opaque by now, would cover it for good.
+                lg.framebuffer.fill(Rgba8::rgba(0, 0, 0, 0));
+            }
             lg.overlay_dma_rgb565(&dma_data);
             lg.complete_frame()
         } else {
@@ -2499,7 +2514,9 @@ impl Eapp {
         }
         // PopCap DMA background present: when the game writes RGB565 pixels
         // to the DMA framebuffer outside the GL frame lifecycle, inject a
-        // DMA-only frame present. Throttle to ~every 10K steps to avoid overhead.
+        // DMA-only frame present. Frames are shown as the guest finishes them
+        // (`handle_bootstrap_return`); this is for a game that draws for a long
+        // time without returning, such as a loading screen.
         // Only inject if no GL frame is currently active (avoid double-begin).
         self.step_counter += 1;
         // A frame that never ends: say where the guest is spinning, once.
@@ -2510,7 +2527,7 @@ impl Eapp {
         }
         if self.bus.hw_dma_dirty
             && self.live_gl.is_some()
-            && self.step_counter % 10000 == 0
+            && self.step_counter % DMA_POLL_STEPS == 0
             && !self
                 .live_gl
                 .as_ref()
@@ -2642,8 +2659,9 @@ impl Eapp {
     /// next instruction to `step`.
     #[inline(never)]
     fn run_plain(&mut self, budget: u64) -> FatalMemResult<u64> {
+        let recompile = self.may_recompile();
         if self.halted
-            || self.step_hooks_live()
+            || (!recompile && self.step_hooks_live())
             || self.bus.watch.is_some()
             || self.frame_counter != self.hang_watch.0
         {
@@ -2651,8 +2669,11 @@ impl Eapp {
         }
         let hang_step = self.hang_watch.1.saturating_add(self.hang_limit);
         let to_hang = hang_step.saturating_sub(self.step_counter + 1);
-        let to_poll = 10_000 - self.step_counter % 10_000 - 1;
+        let to_poll = DMA_POLL_STEPS - self.step_counter % DMA_POLL_STEPS - 1;
         let limit = budget.min(to_hang).min(to_poll);
+        if recompile {
+            return self.run_recompiled(limit);
+        }
         if self.has_hle_loops {
             return self.run_plain_hle(limit);
         }
@@ -12281,6 +12302,9 @@ impl Eapp {
             }
             BootstrapPhase::Running => {
                 self.frame_counter = self.frame_counter.wrapping_add(1);
+                if self.bus.hw_dma_dirty && self.live_gl.as_ref().is_some_and(|lg| !lg.frame_active) {
+                    self.maybe_present_dma_frame();
+                }
                 if self.game_has_ended() {
                     info!(target: "EAPP", "frame {}: the game has ended (lifecycle state 6)", self.frame_counter);
                     if let Err(error) = self.save_store.flush_all() {
@@ -15004,6 +15028,7 @@ impl Memory for EappBus {
 
     #[inline]
     fn w32(&mut self, offset: u32, val: u32) -> MemResult<()> {
+        self.notes.write(offset, 4);
         self.record_watch_hit(4, offset, val);
         match offset {
             FILE_VMA_BASE..=u32::MAX if offset - FILE_VMA_BASE < self.image_len => {
@@ -15026,7 +15051,8 @@ impl Memory for EappBus {
                     if rel >= 0x20000 {
                         let fb_off = rel - 0x20000;
                         if (fb_off as usize) + 4 <= DMA_FB_SIZE {
-                            self.dma_framebuf.bulk_write(fb_off, &val.to_le_bytes());
+                            self.notes.dma = Some(DMA_FB_BASE + fb_off as u32);
+                        self.dma_framebuf.bulk_write(fb_off, &val.to_le_bytes());
                             self.hw_fb_write_count += 1;
                             self.hw_dma_dirty = true;
                             if fb_off < self.hw_fb_write_min {
@@ -15048,6 +15074,7 @@ impl Memory for EappBus {
                     // DMA framebuffer pixel storage
                     let fb_off = (rel - 0x20000) as u32;
                     if (fb_off as usize) + 4 <= DMA_FB_SIZE {
+                        self.notes.dma = Some(DMA_FB_BASE + fb_off as u32);
                         self.dma_framebuf.bulk_write(fb_off, &val.to_le_bytes());
                         self.hw_fb_write_count += 1;
                         self.hw_dma_dirty = true;
@@ -15172,6 +15199,7 @@ impl Memory for EappBus {
 
     #[inline]
     fn w8(&mut self, offset: u32, val: u8) -> MemResult<()> {
+        self.notes.write(offset, 1);
         self.record_watch_hit(1, offset, val as u32);
         match offset {
             FILE_VMA_BASE..=u32::MAX if offset - FILE_VMA_BASE < self.image_len => {
@@ -15191,7 +15219,8 @@ impl Memory for EappBus {
                     if rel >= 0x20000 {
                         let fb_off = rel - 0x20000;
                         if (fb_off as usize) < DMA_FB_SIZE {
-                            self.dma_framebuf.bulk_write(fb_off, &[val]);
+                            self.notes.dma = Some(DMA_FB_BASE + fb_off as u32);
+                        self.dma_framebuf.bulk_write(fb_off, &[val]);
                             self.hw_dma_dirty = true;
                         }
                     }
@@ -15200,6 +15229,7 @@ impl Memory for EappBus {
                 if rel >= 0x20000 {
                     let fb_off = (rel - 0x20000) as u32;
                     if (fb_off as usize) < DMA_FB_SIZE {
+                        self.notes.dma = Some(DMA_FB_BASE + fb_off as u32);
                         self.dma_framebuf.bulk_write(fb_off, &[val]);
                         self.hw_dma_dirty = true;
                     }
@@ -15213,6 +15243,7 @@ impl Memory for EappBus {
 
     #[inline]
     fn w16(&mut self, offset: u32, val: u16) -> MemResult<()> {
+        self.notes.write(offset, 2);
         self.record_watch_hit(2, offset, val as u32);
         match offset {
             FILE_VMA_BASE..=u32::MAX if offset - FILE_VMA_BASE < self.image_len => {
@@ -15232,7 +15263,8 @@ impl Memory for EappBus {
                     if rel >= 0x20000 {
                         let fb_off = rel - 0x20000;
                         if (fb_off as usize) + 2 <= DMA_FB_SIZE {
-                            self.dma_framebuf.bulk_write(fb_off, &val.to_le_bytes());
+                            self.notes.dma = Some(DMA_FB_BASE + fb_off as u32);
+                        self.dma_framebuf.bulk_write(fb_off, &val.to_le_bytes());
                             self.hw_dma_dirty = true;
                         }
                     }
@@ -15241,6 +15273,7 @@ impl Memory for EappBus {
                 if rel >= 0x20000 {
                     let fb_off = (rel - 0x20000) as u32;
                     if (fb_off as usize) + 2 <= DMA_FB_SIZE {
+                        self.notes.dma = Some(DMA_FB_BASE + fb_off as u32);
                         self.dma_framebuf.bulk_write(fb_off, &val.to_le_bytes());
                         self.hw_dma_dirty = true;
                     }

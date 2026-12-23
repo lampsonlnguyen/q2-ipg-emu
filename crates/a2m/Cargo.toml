@@ -1,0 +1,12 @@
+[package]
+name = "a2m"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Recompiles ARMv4T/v5T code to MIPS32r2"
+
+[features]
+sim = []
+
+[dev-dependencies]
+armv4t_emu = { path = "../../vendor/armv4t_emu" }

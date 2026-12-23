@@ -10,7 +10,10 @@ edition = "2018"
 [features]
 gl-trace = []
 control = []
+# Run recompiled code in the MIPS simulator (tests on other computers).
+sim = ["a2m/sim"]
 
 [dependencies]
 log = { path = "../crates/log" }
+a2m = { path = "../crates/a2m" }
 armv4t_emu = { path = "../vendor/armv4t_emu" }

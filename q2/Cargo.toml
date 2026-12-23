@@ -7,3 +7,6 @@ license = "GPL-3.0-or-later"
 [dependencies]
 litewheel-core = { path = "../core" }
 log = { path = "../crates/log" }
+
+[features]
+sim = ["litewheel-core/sim"]

@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "a2m"
+version = "0.1.0"
+dependencies = [
+ "armv4t_emu",
+]
+
+[[package]]
 name = "armv4t_emu"
 version = "0.1.0"
 dependencies = [
@@ -13,6 +20,7 @@ dependencies = [
 name = "litewheel-core"
 version = "0.1.0"
 dependencies = [
+ "a2m",
  "armv4t_emu",
  "log",
 ]

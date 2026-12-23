@@ -2,6 +2,7 @@
 //!
 //!   q2-ipg-emu                                   the app
 //!   q2-ipg-emu --bench GAME SECONDS [SHOT.ppm]   speed test, unthrottled
+//!   q2-ipg-emu --trace GAME FRAMES               a checksum of each picture
 #![cfg_attr(target_arch = "mips", no_main)]
 mod library;
 mod play;
@@ -164,6 +165,12 @@ impl App {
     }
 }
 
+fn picture(e: &litewheel_core::sys::eapp::Eapp) -> (usize, usize, Vec<u32>) {
+    let mut px = Vec::new();
+    let (w, h) = (e.render_callback())(&mut px);
+    (w, h, px)
+}
+
 fn bench(game: &Path, seconds: f64, shot: Option<&String>) -> Result<(), String> {
     let tmp = std::env::temp_dir().join("q2-ipg-emu-bench");
     let bundle = library::prepare(game, &tmp).map_err(|e| e.to_string())?;
@@ -180,13 +187,32 @@ fn bench(game: &Path, seconds: f64, shot: Option<&String>) -> Result<(), String>
     }
     let (took, n) = (start.elapsed().as_secs_f64(), e.frame_count());
     let peak = std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")).unwrap_or("").replace("VmHWM:", "").trim().to_string();
-    println!("{n} game frames in {took:.1} s = {:.1} a second (30 is full speed); {:.1} million ARM instructions a second; peak memory {peak}", n as f64 / took, cycles as f64 / took / 1e6);
+    let how = match e.recompiler_stats() { Some(s) => format!("recompiled: {} blocks, {} KB, {} restarts, {} left to the interpreter", s.blocks, s.bytes / 1024, s.flushes, s.interp), None => "interpreted".into() };
+    println!("{n} game frames in {took:.1} s = {:.1} a second (30 is full speed); {:.1} million ARM instructions a second; peak memory {peak}; {how}", n as f64 / took, cycles as f64 / took / 1e6);
     if let Some(path) = shot {
-        let mut px = Vec::new();
-        let (w, h) = (e.render_callback())(&mut px);
+        let (w, h, px) = picture(&e);
         let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]); }
         std::fs::write(path, out).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Print a checksum of the picture after each of `frames` game frames: the
+/// same with and without the recompiler (LITEWHEEL_JIT=0) means they agree.
+fn trace(game: &Path, frames: u64) -> Result<(), String> {
+    std::env::set_var("LITEWHEEL_EAPP_FIXED_CLOCK", "1");
+    let tmp = std::env::temp_dir().join("q2-ipg-emu-trace");
+    let bundle = library::prepare(game, &tmp).map_err(|e| e.to_string())?;
+    let mut e = play::load(&bundle, &tmp.join("saves"))?;
+    let (mut seen, mut steps) = (0, 0u64);
+    while e.frame_count() < frames && !e.is_halted() && steps < 4_000_000_000 {
+        e.run_cycles(1).map_err(|e| format!("game stopped: {e:#010x?}"))?;
+        while e.frame_count() == seen && !e.is_halted() && steps < 4_000_000_000 { e.run_cycles(997).map_err(|e| format!("game stopped: {e:#010x?}"))?; steps += 997; }
+        steps += 1;
+        seen = e.frame_count();
+        let sum = picture(&e).2.iter().fold(0x811c_9dc5u32, |h, &p| (h ^ (p & 0xffffff)).wrapping_mul(0x0100_0193));
+        println!("{seen} {sum:08x}");
     }
     Ok(())
 }
@@ -195,6 +221,10 @@ fn start(args: Vec<String>) -> i32 {
     if args.get(1).is_some_and(|a| a == "--bench") {
         let (Some(game), Some(Ok(secs))) = (args.get(2), args.get(3).map(|s| s.parse())) else { eprintln!("usage: q2-ipg-emu --bench GAME SECONDS [SHOT.ppm]"); return 2 };
         return match bench(Path::new(game), secs, args.get(4)) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
+    }
+    if args.get(1).is_some_and(|a| a == "--trace") {
+        let (Some(game), Some(Ok(n))) = (args.get(2), args.get(3).map(|s| s.parse())) else { eprintln!("usage: q2-ipg-emu --trace GAME FRAMES"); return 2 };
+        return match trace(Path::new(game), n) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
     }
     let card = PathBuf::from(std::env::var_os("Q2_CARD_ROOT").unwrap_or_else(|| "/mnt/mmc".into()));
     let (games, data) = (card.join(".emuhub/ROMs/ipod"), card.join(".emuhub/q2-ipg-emu"));
