@@ -10,12 +10,17 @@ fn main() {
     let mut files: Vec<PathBuf> = std::fs::read_dir(faad.join("libfaad")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "c")).collect();
     files.sort();
     files.push(root.join("q2/c/glue.c"));
+    // Debian's headers have no list of missing functions for hard-float
+    // NaN-2008 (the Q2's kind); nothing here uses such a function.
+    std::fs::create_dir_all(out.join("inc/gnu")).unwrap();
+    std::fs::write(out.join("inc/gnu/stubs-o32_hard_2008.h"), "").unwrap();
     let mut objects = Vec::new();
     for f in &files {
         let o = out.join(f.file_name().unwrap()).with_extension("o");
         let mut c = Command::new(if q2 { "clang" } else { "cc" });
         if q2 {
             c.args(["--target=mipsel-linux-gnu", "-march=mips32r2", "-mabi=32", "-mfp64", "-mnan=2008", "-mabs=2008"]);
+            c.arg("-isystem").arg(out.join("inc"));
             c.arg("-isystem").arg(std::env::var("Q2_HEADERS").unwrap_or_else(|_| "/usr/mipsel-linux-gnu/include".into()));
         }
         c.args(["-O2", "-fPIC", "-w", "-fno-strict-aliasing", "-U_FORTIFY_SOURCE", "-fno-stack-protector"]);
