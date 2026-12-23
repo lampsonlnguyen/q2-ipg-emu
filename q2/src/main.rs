@@ -2,7 +2,7 @@
 //!
 //!   q2-ipg-emu                                   the app
 //!   q2-ipg-emu --bench GAME SECONDS [SHOT.ppm]   speed test, unthrottled
-//!   q2-ipg-emu --trace GAME FRAMES               a checksum of each picture
+//!   q2-ipg-emu --trace GAME FRAMES [SOUND.wav]   a checksum of each picture, and the sound
 #![cfg_attr(target_arch = "mips", no_main)]
 mod covers;
 mod library;
@@ -273,11 +273,13 @@ fn bench(game: &Path, seconds: f64, shot: Option<&String>) -> Result<(), String>
 
 /// Print a checksum of the picture after each of `frames` game frames: the
 /// same with and without the recompiler (LITEWHEEL_JIT=0) means they agree.
-fn trace(game: &Path, frames: u64) -> Result<(), String> {
+fn trace(game: &Path, frames: u64, wav: Option<&String>) -> Result<(), String> {
     std::env::set_var("LITEWHEEL_EAPP_FIXED_CLOCK", "1");
     let tmp = std::env::temp_dir().join("q2-ipg-emu-trace");
     let bundle = library::prepare(game, &tmp).map_err(|e| e.to_string())?;
     let mut e = play::load(&bundle, &tmp.join("saves"))?;
+    let sounds = e.audio_event_queue();
+    let (mut mixer, mut sound) = (sound::Mixer::default(), Vec::<i16>::new());
     let (mut seen, mut steps) = (0, 0u64);
     while e.frame_count() < frames && !e.is_halted() && steps < 4_000_000_000 {
         e.run_cycles(1).map_err(|e| format!("game stopped: {e:#010x?}"))?;
@@ -286,6 +288,22 @@ fn trace(game: &Path, frames: u64) -> Result<(), String> {
         seen = e.frame_count();
         let sum = picture(&e).2.iter().fold(0x811c_9dc5u32, |h, &p| (h ^ (p & 0xffffff)).wrapping_mul(0x0100_0193));
         println!("{seen} {sum:08x}");
+        if wav.is_some() {
+            for s in sounds.lock().unwrap().drain(..) {
+                eprintln!("sound at {seen}: kind {} id {} volume {:.2} rate {:.2} {}", s.resource_type, s.resource_index, s.volume, s.rate, s.host_path.as_deref().and_then(Path::file_name).unwrap_or_default().to_string_lossy());
+                mixer.event(&s);
+            }
+            let at = sound.len();
+            sound.resize(at + sound::RATE as usize / 30 * 2, 0);
+            mixer.render(&mut sound[at..], 1.0, false, false);
+        }
+    }
+    if let Some(path) = wav {
+        let (n, mut out) = (sound.len() as u32 * 2, Vec::new());
+        for (tag, v) in [(b"RIFF", n + 36), (b"WAVE", u32::from_le_bytes(*b"fmt ")), (&[16, 0, 0, 0], 0x0002_0001), (&sound::RATE.to_le_bytes(), sound::RATE * 4), (&[4, 0, 16, 0], u32::from_le_bytes(*b"data"))] { out.extend_from_slice(tag); out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend(sound.iter().flat_map(|s| s.to_le_bytes()));
+        std::fs::write(path, out).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -296,8 +314,8 @@ fn start(args: Vec<String>) -> i32 {
         return match bench(Path::new(game), secs, args.get(4)) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
     }
     if args.get(1).is_some_and(|a| a == "--trace") {
-        let (Some(game), Some(Ok(n))) = (args.get(2), args.get(3).map(|s| s.parse())) else { eprintln!("usage: q2-ipg-emu --trace GAME FRAMES"); return 2 };
-        return match trace(Path::new(game), n) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
+        let (Some(game), Some(Ok(n))) = (args.get(2), args.get(3).map(|s| s.parse())) else { eprintln!("usage: q2-ipg-emu --trace GAME FRAMES [SOUND.wav]"); return 2 };
+        return match trace(Path::new(game), n, args.get(4)) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
     }
     let card = PathBuf::from(std::env::var_os("Q2_CARD_ROOT").unwrap_or_else(|| "/mnt/mmc".into()));
     let (games, data) = (card.join(".emuhub/ROMs/ipod"), card.join(".emuhub/q2-ipg-emu"));

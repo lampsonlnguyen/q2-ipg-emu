@@ -13,7 +13,7 @@ impl fmt::Display for Level {
 
 static MAX: AtomicUsize = AtomicUsize::new(Level::Warn as usize);
 /// Lines still allowed: a game that warns every frame must not fill the card.
-static LEFT: AtomicUsize = AtomicUsize::new(4000);
+static LEFT: AtomicUsize = AtomicUsize::new(300);
 
 pub fn set_max_level(level: Level) { MAX.store(level as usize, Ordering::Relaxed); }
 #[inline(always)]

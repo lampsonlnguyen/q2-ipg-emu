@@ -25,14 +25,14 @@ const KEEP_BYTES: usize = 10 << 20;
 /// Longer than this and an AAC file is played as it decodes.
 const SHORT: usize = RATE as usize * 2 * 6;
 
-enum Source { Clip(Arc<Pcm>), Stream { aac: Aac, buf: Vec<i16>, repeat: bool } }
+enum Source { Clip(Arc<Pcm>, /** again and again */ bool), Stream { aac: Aac, buf: Vec<i16>, repeat: bool } }
 struct Voice { id: Option<u32>, source: Source, /** 16.16 frames */ at: u64, rate: f32, volume: f32 }
 
 impl Voice {
     fn mix(&mut self, out: &mut [i32]) -> bool {
         let gain = (self.volume.clamp(0.0, 1.0) * 256.0) as i32;
         match &mut self.source {
-            Source::Clip(c) => Self::add(&c.data, c.rate, &mut self.at, self.rate, gain, out),
+            Source::Clip(c, repeat) => Self::add(&c.data, c.rate, &mut self.at, self.rate, gain, out, *repeat),
             Source::Stream { aac, buf, repeat } => {
                 let need = |hz: u32| ((out.len() / 2) as u64 * hz as u64 / RATE as u64 + 4) as usize * 2;
                 let mut ends = 0;
@@ -41,7 +41,7 @@ impl Voice {
                     ends += 1;
                     if !*repeat || ends > 1 || !aac.restart() { *repeat = false; break; }
                 }
-                let more = Self::add(buf, aac.rate, &mut self.at, 1.0, gain, out);
+                let more = Self::add(buf, aac.rate, &mut self.at, 1.0, gain, out, false);
                 let used = ((self.at >> 16) as usize * 2).min(buf.len());
                 buf.drain(..used);
                 self.at &= 0xffff;
@@ -49,15 +49,19 @@ impl Voice {
             }
         }
     }
-    fn add(data: &[i16], hz: u32, at: &mut u64, rate: f32, gain: i32, out: &mut [i32]) -> bool {
+    fn add(data: &[i16], hz: u32, at: &mut u64, rate: f32, gain: i32, out: &mut [i32], repeat: bool) -> bool {
         let step = ((hz as f64 * rate.clamp(0.05, 8.0) as f64 / RATE as f64) * 65536.0) as u64;
         for o in out.chunks_exact_mut(2) {
-            let i = (*at >> 16) as usize * 2;
-            if i + 1 >= data.len() { return false; }
+            let mut i = (*at >> 16) as usize * 2;
+            if i + 1 >= data.len() {
+                if !repeat || data.len() < 2 { return false; }
+                *at %= (data.len() as u64 / 2) << 16;
+                i = (*at >> 16) as usize * 2;
+            }
             let f = (*at & 0xffff) as i32 >> 1;
             for c in 0..2 {
                 let a = data[i + c] as i32;
-                let b = data.get(i + 2 + c).map_or(a, |&b| b as i32);
+                let b = data.get(i + 2 + c).or(if repeat { data.get(c) } else { None }).map_or(a, |&b| b as i32);
                 o[c] += (a + ((b - a) * f >> 15)) * gain >> 8;
             }
             *at += step;
@@ -92,11 +96,11 @@ impl Mixer {
         self.clips.insert(path.to_path_buf(), (pcm.clone(), self.used));
         Some(pcm)
     }
-    fn source(&mut self, path: &Path, repeat: bool) -> Option<Source> {
-        if !repeat { if let Some(c) = self.clip(path) { return Some(Source::Clip(c)); } }
+    fn source(&mut self, path: &Path, repeat: bool, effect: bool) -> Option<Source> {
+        if !repeat || effect { if let Some(c) = self.clip(path) { return Some(Source::Clip(c, repeat)); } }
         let file = Arc::new(std::fs::read(path).ok()?);
         if let Some(aac) = Aac::open(file.clone()) { return Some(Source::Stream { aac, buf: Vec::new(), repeat }); }
-        media::wav(&file).map(|p| Source::Clip(Arc::new(p)))
+        media::wav(&file).map(|p| Source::Clip(Arc::new(p), repeat))
     }
     pub fn event(&mut self, e: &EappAudioEvent) {
         match e.resource_type {
@@ -107,7 +111,7 @@ impl Mixer {
             kind => {
                 let Some(path) = &e.host_path else { return };
                 let music = kind == AUDIO_EVENT_MUSIC;
-                let Some(source) = self.source(path, music && e.resource_index != 0) else {
+                let Some(source) = self.source(path, if music { e.resource_index != 0 } else { e.repeat }, !music) else {
                     self.missing += 1;
                     if self.missing <= 20 { eprintln!("can't play {}", path.display()); }
                     return;

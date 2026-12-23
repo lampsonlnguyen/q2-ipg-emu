@@ -84,6 +84,8 @@ const SAVE_DIR: &str = ".litewheel-saves";
 /// `audio_fields` key holding the PCM pointer from `Audio:7`. Outside the
 /// descriptor's real 0x00..0x40 field range.
 const RAW_PCM_PTR_FIELD: u32 = 0x1000;
+/// When a voice will have played out, as a frame number.
+const VOICE_END_FIELD: u32 = 0x108;
 const LEGACY_SAVE_DIRS: &[&str] = &[".fliwheel-saves", ".clicky-saves"];
 
 thread_local! {
@@ -630,6 +632,8 @@ pub struct EappAudioEvent {
     pub rate: f32,
     /// Gain, 0.0 to 1.0.
     pub volume: f32,
+    /// Play it again and again until it is stopped.
+    pub repeat: bool,
 }
 
 pub type EappAudioEventQueue = Arc<Mutex<VecDeque<EappAudioEvent>>>;
@@ -853,6 +857,10 @@ pub struct Eapp {
     /// to the guest's normalized 8-bit wheel ring. The host model keeps the
     /// physical 96-detent position so subsequent deltas and wrap behavior
     /// remain faithful to the hardware.
+    /// Frames the finger still counts as resting on the wheel.
+    wheel_rest: u8,
+    /// Travel the guest has not been shown yet.
+    wheel_owed: f32,
     wheel_position: u8,
     /// LOST's direct-runner oracle uses the RetailOS wheel encoder recovered
     /// in the PR reference: a 120-step raw ring transformed into the low byte
@@ -1089,6 +1097,7 @@ pub struct Eapp {
     /// Set once the game has ended itself (lifecycle state 6, see
     /// `game_has_ended`). The host closes the session on it.
     finished: Arc<AtomicBool>,
+    leave: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU32>,
     /// Optional live OpenGLES HLE state. Present only when
     /// `FLIWHEEL_EXPERIMENTAL_GL_HLE=1`; when `None` the legacy fill-color
@@ -1461,6 +1470,8 @@ impl Eapp {
             input_event_reversed_owner: None,
             input_event_reversed_clear_pending: false,
             wheel_position: 0,
+            wheel_rest: 0,
+            wheel_owed: 0.0,
             lost_wheel_raw: 0,
             lost_wheel_remainder: 0.0,
             lost_wheel_pending: VecDeque::new(),
@@ -1568,6 +1579,7 @@ impl Eapp {
             halted: false,
             stop_signal: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
+            leave: Arc::new(AtomicBool::new(false)),
             frame_seq: Arc::new(AtomicU32::new(0)),
             live_gl: Self::maybe_init_live_gl(game_id),
             usse_program: None,
@@ -1744,6 +1756,13 @@ impl Eapp {
 
     pub fn frame_seq(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.frame_seq)
+    }
+
+    /// Set it and the next frame carries lifecycle state 5, RetailOS's "you are
+    /// about to be closed": the game saves, then answers 6 (`finished_signal`).
+    /// Games that take their state from elsewhere ignore it.
+    pub fn leave_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.leave)
     }
 
     /// True once the game has quit by itself (its own Quit, after saving).
@@ -3215,7 +3234,9 @@ impl Eapp {
         // build (the purchased copies on a player) draws through the retail
         // renderer, which needs no tuning: live GL left them flipped or black.
         // `FLIWHEEL_EAPP_GL_MODEL=live|retail` overrides.
-        !is_scene_title(&self.metadata.title)
+        // PAC-MAN (AAAAA) is better there too: the battery's colour, the row its
+        // sprites are read from, and half as much time again.
+        !is_scene_title(&self.metadata.title) || self.metadata.title == "AAAAA"
     }
 
     #[allow(dead_code)]
@@ -8458,7 +8479,31 @@ impl Eapp {
     }
 
     fn wheel_input_bits(&mut self, delta: f32) -> u32 {
-        Self::wheel_frame_bits(&mut self.wheel_position, delta)
+        // Games turn positions into movement themselves and start afresh when
+        // the finger lifts. A slow turn leaves frames with no travel in them:
+        // reporting those as a lifted finger lost the next step. So the finger
+        // stays for a few frames, and a new touch shows where it lands before
+        // it moves.
+        const REST_FRAMES: u8 = 5;
+        self.wheel_owed += delta;
+        let here = (1 << 30) | Self::normalized_wheel_position(self.wheel_position) as u32;
+        if self.wheel_rest == 0 {
+            if self.wheel_owed.abs() < 0.5 {
+                return 0;
+            }
+            self.wheel_rest = REST_FRAMES;
+            return here;
+        }
+        // At most a third of the ring at once, or a fast turn reads as its reverse.
+        let step = self.wheel_owed.clamp(-16.0, 16.0);
+        let bits = Self::wheel_frame_bits(&mut self.wheel_position, step);
+        if bits == 0 {
+            self.wheel_rest -= 1;
+            return here;
+        }
+        self.wheel_owed -= ((step * 2.0) as i16) as f32 / 2.0;
+        self.wheel_rest = REST_FRAMES;
+        bits
     }
 
     /// Inverse of [`Self::normalized_wheel_position`]: the detent nearest to
@@ -9324,7 +9369,10 @@ impl Eapp {
                     _ => 3,
                 };
                 self.audio_fields.insert((args[0], 0x3d), state);
-                if ordinal == 5 && !self.has_title_sfx_path() {
+                if ordinal == 5 && self.uses_namco_voices() {
+                    self.audio_fields.remove(&(args[0], VOICE_END_FIELD));
+                }
+                if ordinal == 5 && (!self.has_title_sfx_path() || self.uses_namco_voices()) {
                     self.queue_audio_event(AUDIO_EVENT_VOICE_STOP, args[0], None);
                 }
                 0
@@ -9364,6 +9412,12 @@ impl Eapp {
                     }
                     self.bind_raw_pcm_audio_source(args[0]);
                 }
+                0
+            }
+            16 if self.uses_namco_voices() => {
+                // Plays: 0 is "until stopped". PAC-MAN sets it before its
+                // sirens and nothing else.
+                self.audio_fields.insert((args[0], 0x2c), args[1]);
                 0
             }
             0 => {
@@ -9469,6 +9523,12 @@ impl Eapp {
                 self.bind_raw_pcm_audio_source(args[0]);
                 0
             }
+            7 if self.uses_pacman_wav_audio_source_abi() => {
+                // PAC-MAN gives a source its (still empty) sample buffer here,
+                // asks for it back with #23 and reads the WAV into it.
+                self.audio_fields.insert((args[0], 0x04), args[1]);
+                0
+            }
             7 if self.metadata.title == "12345" && self.gl_hle_enabled() => {
                 // Vortex stores all 47 effects in one raw bank. The guest's
                 // Audio:7 calls arrive in bank order, so bind each call to
@@ -9496,6 +9556,10 @@ impl Eapp {
                         );
                     }
                 }
+                0
+            }
+            2 if self.uses_namco_voices() => {
+                self.play_namco_voice(args[0]);
                 0
             }
             2 => {
@@ -9546,6 +9610,9 @@ impl Eapp {
                 .get(&(args[0], 0x04))
                 .copied()
                 .unwrap_or(0),
+            39 if self.uses_namco_voices() => {
+                u32::from(self.audio_fields.get(&(args[0], VOICE_END_FIELD)).is_some_and(|&end| (self.frame_counter as u32) < end))
+            }
             39 => u32::from(self.audio_fields.get(&(args[0], 0x3d)) == Some(&1)),
             1 => {
                 let removed = self.audio_handles.remove(&args[0]);
@@ -9968,7 +10035,7 @@ impl Eapp {
             let is_texas = self.metadata.title == "33333";
             let is_sudoku = self.metadata.title == "50513";
             let is_royal = self.metadata.title == "50514";
-            let is_mspacman = self.metadata.title == "14004";
+            let is_mspacman = matches!(self.metadata.title.as_str(), "14004" | "AAAAA");
             let is_lost = self.metadata.title == "1B200";
             let is_vortex = self.metadata.title == "12345";
             let is_sat = matches!(self.metadata.title.as_str(), "11050" | "11051" | "11052");
@@ -10096,7 +10163,7 @@ impl Eapp {
                 self.write_guest_u32(owner.wrapping_add(0x24), byte_count);
                 self.async_callback_queued_count = self.async_callback_queued_count.wrapping_add(1);
                 self.pending_guest_calls.push_back(PendingGuestCall {
-                    pc: 0x1801_68f8,
+                    pc: if owner_internal_cb != 0 { owner_internal_cb } else { 0x1801_68f8 },
                     arg0: owner,
                     arg1: 0,
                     arg2: 0,
@@ -10282,7 +10349,7 @@ impl Eapp {
             let is_texas = self.metadata.title == "33333";
             let is_sudoku = self.metadata.title == "50513";
             let is_royal = self.metadata.title == "50514";
-            let is_mspacman = self.metadata.title == "14004";
+            let is_mspacman = matches!(self.metadata.title.as_str(), "14004" | "AAAAA");
             let is_lost = self.metadata.title == "1B200";
             let is_mahjong = self.metadata.title == "77777";
             let is_vortex = self.metadata.title == "12345";
@@ -10683,7 +10750,7 @@ impl Eapp {
                 // this AsyncFileIO:2 wrapper; it compares them and then
                 // consumes owner+0x20 as the completion status.
                 let owner_op = self.read_guest_u8(owner.wrapping_add(0x04)).unwrap_or(0);
-                if sudoku_complete && owner_op == 5 {
+                if (sudoku_complete || mspacman_complete) && owner_op == 5 {
                     // Sudoku's 0x1801b14c path is a seek before the following
                     // type-3 payload read. The guest passes the absolute RLB
                     // position in owner+0x0c; keep the staged host image at
@@ -10699,7 +10766,7 @@ impl Eapp {
                             info!(
                                 target: "EAPP_IMPORT",
                                 "AsyncFileIO:2 {} seek owner={:#010x} handle={:#010x} offset={}",
-                                if sudoku_complete { "Sudoku" } else { "Sims" },
+                                if sudoku_complete { "Sudoku" } else { "PAC-MAN" },
                                 owner,
                                 handle,
                                 staged.offset
@@ -10740,10 +10807,9 @@ impl Eapp {
                                 if let Some(staged) = self.staged_files.get_mut(&req) {
                                     staged.offset = staged.offset.saturating_add(count);
                                 }
-                                self.write_guest_u32(
-                                    callback_ctx.wrapping_add(0x14c),
-                                    count as u32,
-                                );
+                                if callback_ctx != 0 {
+                                    self.write_guest_u32(callback_ctx.wrapping_add(0x14c), count as u32);
+                                }
                                 self.write_guest_u32(owner.wrapping_add(0x24), count as u32);
                                 info!(
                                     target: "EAPP_IMPORT",
@@ -10863,7 +10929,7 @@ impl Eapp {
                 let is_texas = self.metadata.title == "33333";
                 let is_sudoku = self.metadata.title == "50513";
                 let is_royal = self.metadata.title == "50514";
-                let is_mspacman = self.metadata.title == "14004";
+                let is_mspacman = matches!(self.metadata.title.as_str(), "14004" | "AAAAA");
                 let is_mahjong = self.metadata.title == "77777";
                 let is_vortex = self.metadata.title == "12345";
                 let is_sat = matches!(self.metadata.title.as_str(), "11050" | "11051" | "11052");
@@ -10972,7 +11038,7 @@ impl Eapp {
                         let payload_addr = existing_stage
                             .map(|(payload_addr, _)| payload_addr)
                             .unwrap_or_else(|| self.alloc_staged_payload(n));
-                        let payload_offset = if is_mahjong || is_iquiz {
+                        let payload_offset = if is_mahjong || is_iquiz || is_mspacman {
                             // A new RetailOS open starts at offset zero even if
                             // the host-side staged image is reused.
                             0
@@ -11428,10 +11494,11 @@ impl Eapp {
                                 // request status and byte count before handing the
                                 // loaded TGA to its resource owner. The measured
                                 // contract reaches the guest's own TGA parser and
-                                // the first playable maze, so enable it for the
-                                // title's normal path.
-                                let pacman_texture_read = is_pacman
-                                    && host_path.extension().map_or(false, |ext| ext == "tga");
+                                // the first playable maze. Its saves and sounds go
+                                // through the same trampoline: without the count
+                                // it took every one of them for a failed read. A
+                                // save that isn't there yet stays one.
+                                let pacman_read = is_pacman && n > 0;
                                 let complete =
                                     tetris_complete
                                         || texas_complete
@@ -11439,7 +11506,7 @@ impl Eapp {
                                         || is_iquiz
                                         || popcap_resource_read
                                         || mspacman_resource_read
-                                        || pacman_texture_read;
+                                        || pacman_read;
                                 // LOST uses the same request completion callback as the
                                 // reference runner's direct HLE path, but its callback consumes
                                 // the transfer count through the owner object rather than through
@@ -11463,7 +11530,7 @@ impl Eapp {
                                         || is_iquiz
                                         || popcap_resource_read
                                         || mspacman_resource_read
-                                        || pacman_texture_read
+                                        || pacman_read
                                     {
                                         0
                                     } else {
@@ -12397,6 +12464,11 @@ impl Eapp {
                 != 0;
             let _ = self.write_guest_bytes(self.app_object, &[answered as u8]);
         }
+        if self.leave.swap(false, Ordering::Relaxed) && self.metadata.title != "1B200" && !self.is_sims_engine()
+            && self.frame_context != 0 && self.read_guest_u8(self.frame_context) != Some(6)
+        {
+            let _ = self.write_guest_bytes(self.frame_context, &[5]);
+        }
         if self.retail_async_enabled() {
             // RetailOS stores the completed AsyncFileIO requests at ctx+0x2c
             // before every frame-vector call (`0x0024dacc`).
@@ -12761,6 +12833,7 @@ impl Eapp {
             host_path: host_path.clone(),
             rate,
             volume,
+            repeat: false,
         };
         if let Ok(mut queue) = self.audio_events.lock() {
             // A headless run may never drain the frontend queue. Keep the
@@ -13001,6 +13074,28 @@ impl Eapp {
 
     fn uses_wav_audio_source_abi(&self) -> bool {
         matches!(self.metadata.title.as_str(), "44444" | "55555" | "99999")
+    }
+
+    /// PAC-MAN and Ms. PAC-MAN share one sound layer: a source per effect,
+    /// played with #2, stopped with #5, repeated with #16.
+    fn uses_namco_voices(&self) -> bool {
+        self.uses_pacman_wav_audio_source_abi() || self.uses_mspacman_wav_audio_source_abi()
+    }
+
+    fn play_namco_voice(&mut self, handle: u32) {
+        let Some(path) = self.audio_handles.get(&handle).and_then(|s| s.host_path.clone()) else { return };
+        let field = |s: &Self, off: u32| s.audio_fields.get(&(handle, off)).copied();
+        let rate = field(self, 0x20).map_or(1.0, pcm_pitch_rate);
+        let volume = field(self, 0x1c).map_or(0x7fff, |v| v.min(0x7fff)) as f32 / 32767.0;
+        let repeat = field(self, 0x2c) == Some(0);
+        let bytes_a_second = field(self, 0x10).unwrap_or(44_100) * field(self, 0x14).unwrap_or(1).max(1) * (field(self, 0x18).unwrap_or(16) / 8).max(1);
+        let frames = (u64::from(field(self, 0x08).unwrap_or(0)) * 30).div_ceil(u64::from(bytes_a_second.max(1))) as u32;
+        let end = if repeat { u32::MAX } else { (self.frame_counter as u32).saturating_add(frames) };
+        self.audio_fields.insert((handle, VOICE_END_FIELD), end);
+        self.queue_audio_event_with(AUDIO_EVENT_VOICE, handle, Some(path), rate, volume);
+        if let (true, Ok(mut queue)) = (repeat, self.audio_events.lock()) {
+            if let Some(event) = queue.back_mut() { event.repeat = true; }
+        }
     }
 
     fn uses_pacman_wav_audio_source_abi(&self) -> bool {

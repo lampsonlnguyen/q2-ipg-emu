@@ -15,6 +15,7 @@ pub struct Session {
     touch: Box<dyn FnMut(Option<u8>) + Send>,
     sounds: EappAudioEventQueue,
     output: Option<Output>,
+    leave: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
@@ -41,7 +42,7 @@ impl Session {
         let (dead, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let mut s = Session {
             keys: controls.keys, scroll: controls.wheel, render: e.render_callback(), sounds: e.audio_event_queue(), touch: e.wheel_touch_callback(), output: None,
-            stop: e.stop_signal(), finished: e.finished_signal(), commits: e.save_commits(), frames: e.frame_seq(),
+            stop: e.stop_signal(), finished: e.finished_signal(), leave: e.leave_signal(), commits: e.save_commits(), frames: e.frame_seq(),
             dead: dead.clone(), paused: paused.clone(), frame: Vec::new(), wheel: 0, release: Vec::new(), thread: None,
         };
         s.sound(sound);
@@ -84,19 +85,23 @@ impl Session {
     pub fn finger(&mut self, at: Option<u8>) { (self.touch)(at); }
     pub fn over(&self) -> bool { self.dead.load(Relaxed) || self.finished.load(Relaxed) }
     pub fn crashed(&self) -> bool { self.dead.load(Relaxed) && !self.finished.load(Relaxed) }
-    /// Leave as an iPod does: press Menu so the game can save, wait for the
-    /// files to settle (`limit` at most), then stop.
+    /// Leave as an iPod does: tell the game it is being closed, so it can save,
+    /// and wait for it to finish or its files to settle (`limit` at most). A
+    /// game that does nothing about it by half time gets a press of Menu.
     pub fn quit(&mut self, limit: Duration) {
         if !self.over() {
             self.pause(false);
             let (start, mut seen, mut settled) = (Instant::now(), self.commits.load(Relaxed), None::<Instant>);
-            self.tap(EappKey::Menu);
+            self.leave.store(true, Relaxed);
+            let mut menu = false;
             while start.elapsed() < limit && !self.over() && !settled.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
                 std::thread::sleep(Duration::from_millis(20));
                 self.tick();
                 let n = self.commits.load(Relaxed);
                 if n != seen { seen = n; settled = Some(Instant::now()); }
+                if !menu && settled.is_none() && start.elapsed() > limit / 2 { menu = true; self.tap(EappKey::Menu); }
             }
+            eprintln!("left after {} ms: {}", start.elapsed().as_millis(), if self.finished.load(Relaxed) { "the game finished" } else if settled.is_some() { "its files settled" } else { "no answer" });
         }
         self.stop.store(true, Relaxed);
         if let Some(t) = self.thread.take() { let _ = t.join(); }

@@ -1629,7 +1629,12 @@ fn sample_texel(
     if nearest {
         // A 1:1 blit takes the nearest texel whole: the bilinear weights
         // would be one 1 and three 0s, giving the same bytes.
-        let p = at(if dx >= 0.5 { x1 } else { x0 }, if dy >= 0.5 { y1 } else { y0 });
+        // Half-way between two rows, the lower v wins: the iPod keeps rows top
+        // down, so its rounding runs the other way from ours. PAC-MAN puts
+        // every sprite exactly there (v = n + 0.5 at a pixel's edge), and the
+        // other choice drew each one a row off, with a line of its neighbour
+        // in the sheet. The margin is for float noise around the tie.
+        let p = at(if dx >= 0.5 { x1 } else { x0 }, if dy > 0.504 { y1 } else { y0 });
         let a_t = t.rgba[p + 3];
         if a_t < 8 && !ignore_colour_key {
             return None;

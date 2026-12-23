@@ -78,7 +78,7 @@ mod sound {
         let p = super::temp(&name.replace('.', "-")).join(name);
         Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=440:duration=2:sample_rate=32000"]).args(args).arg(&p).status().ok()?.success().then_some(p)
     }
-    fn event(kind: u32, index: u32, path: Option<PathBuf>) -> EappAudioEvent { EappAudioEvent { frame: 0, resource_type: kind, resource_index: index, host_path: path, rate: 1.0, volume: 1.0 } }
+    fn event(kind: u32, index: u32, path: Option<PathBuf>) -> EappAudioEvent { EappAudioEvent { frame: 0, resource_type: kind, resource_index: index, host_path: path, rate: 1.0, volume: 1.0, repeat: false } }
     /// (rising crossings a second, loudest sample) of the left channel
     fn measure(m: &mut Mixer, seconds: f32) -> (f32, i16) {
         let mut out = vec![0i16; (RATE as f32 * seconds) as usize / 512 * 1024];
@@ -123,6 +123,16 @@ mod sound {
         let one = measure(&mut m, 0.3).1;
         assert!(one < 6000, "five voices at once: {one}");
         m.event(&event(AUDIO_EVENT_VOICE_STOP, 7, None));
+        assert_eq!(measure(&mut m, 0.2).1, 0);
+    }
+    #[test]
+    fn a_repeating_voice_has_no_gap_and_stops() {
+        let Some(p) = tone("siren.wav", &["-c:a", "pcm_s16le", "-t", "0.5"]) else { return };
+        let mut m = Mixer::default();
+        m.event(&EappAudioEvent { repeat: true, ..event(AUDIO_EVENT_VOICE, 12, Some(p)) });
+        let (hz, loud) = measure(&mut m, 4.0);
+        assert!((hz - 440.0).abs() < 4.0 && loud > 1500, "{hz} Hz, {loud}");
+        m.event(&event(AUDIO_EVENT_VOICE_STOP, 12, None));
         assert_eq!(measure(&mut m, 0.2).1, 0);
     }
     #[test]
