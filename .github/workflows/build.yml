@@ -51,7 +51,8 @@ jobs:
       - name: Run the ARM test program on emulated MIPS
         run: |
           sh homebrew/build.sh /tmp/demo
-          qemu-mipsel -cpu P5600 -L "$HOME/.cache/q2/sysroot" dist/.ipg-emu/q2-ipg-emu --bench /tmp/demo/Demo.ipg 20 /tmp/demo/q2.ppm
+          qemu-mipsel -cpu P5600 -L "$HOME/.cache/q2/sysroot" dist/.ipg-emu/q2-ipg-emu --bench /tmp/demo/Demo.ipg 20 /tmp/demo/q2.ppm > /tmp/run.log 2>&1 || { cat /tmp/run.log; echo "::error::$(tail -c 1500 /tmp/run.log | tr '\n' ' ')"; exit 1; }
+          echo "::notice::$(tail -1 /tmp/run.log)"
           python3 -c "from PIL import Image; im = Image.open('/tmp/demo/q2.ppm'); assert im.size == (320, 240) and len(im.getcolors(99999)) > 100"
       - uses: actions/upload-artifact@v6
         with:
