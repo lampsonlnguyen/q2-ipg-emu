@@ -28,3 +28,16 @@ __asm__(".set noreorder\n"
         ".set reorder\n");
 /* glibc reads this marker to pick its current stdio ABI */
 const int _IO_stdin_used = 0x20001;
+
+/* glibc 2.28 keeps these four in libc_nonshared.a, which a device doesn't
+ * carry: each only adds the struct version (3 on o32) to the real call. */
+struct stat64;
+enum { STAT_VER = 3 };
+int __xstat64(int ver, const char *path, struct stat64 *out);
+int __lxstat64(int ver, const char *path, struct stat64 *out);
+int __fxstat64(int ver, int fd, struct stat64 *out);
+int __fxstatat64(int ver, int dir, const char *path, struct stat64 *out, int flags);
+int stat64(const char *path, struct stat64 *out) { return __xstat64(STAT_VER, path, out); }
+int lstat64(const char *path, struct stat64 *out) { return __lxstat64(STAT_VER, path, out); }
+int fstat64(int fd, struct stat64 *out) { return __fxstat64(STAT_VER, fd, out); }
+int fstatat64(int dir, const char *path, struct stat64 *out, int flags) { return __fxstatat64(STAT_VER, dir, path, out, flags); }
