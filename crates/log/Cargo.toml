@@ -1,0 +1,6 @@
+[package]
+name = "log"
+version = "0.4.99"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "The few parts of the log facade the emulator uses, writing to stderr"

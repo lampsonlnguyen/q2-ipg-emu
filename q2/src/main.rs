@@ -1,0 +1,223 @@
+//! iPod Games for Q2 Pod: picks a game, runs it in the litewheel core.
+//!
+//!   q2-ipg-emu                                   the app
+//!   q2-ipg-emu --bench GAME SECONDS [SHOT.ppm]   speed test, unthrottled
+#![cfg_attr(target_arch = "mips", no_main)]
+mod library;
+mod play;
+mod q2;
+mod screen;
+mod zip;
+use litewheel_core::gui::TakeControls;
+use litewheel_core::sys::eapp::EappKey;
+use play::Session;
+use q2::Event;
+use screen::{Canvas, W};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+const RETURN: u32 = 170;
+const PLAY: u32 = 171;
+const CENTRE: u32 = 218;
+const PREV: u32 = 222;
+const NEXT: u32 = 223;
+const INK: u32 = 0xf2f4f8;
+const SOFT: u32 = 0x9aa3b2;
+const PAGE: u32 = 0x14171d;
+const LIT: u32 = 0x2f6fde;
+
+struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, games: PathBuf, data: PathBuf, fill: bool }
+
+impl App {
+    fn show(&mut self) { self.panel.show(&self.canvas); }
+    fn message(&mut self, title: &str, text: &str) {
+        self.canvas.clear(PAGE);
+        self.canvas.centre(120, true, title, INK);
+        self.canvas.wrapped(152, 290, text, SOFT);
+        self.show();
+    }
+    fn hold_message(&mut self, title: &str, text: &str) {
+        self.message(title, text);
+        while !q2::QUIT.load(Relaxed) {
+            if self.input.wait(200).iter().any(|e| matches!(e, Event::Key(CENTRE, true) | Event::Key(RETURN, false) | Event::Up(..))) { return; }
+        }
+    }
+    /// A list driven by wheel, Centre, Return and taps. None: Return.
+    fn choose(&mut self, title: &str, rows: &[String], mut at: usize, over_game: bool) -> Option<usize> {
+        const TOP: i32 = 74;
+        const ROW: i32 = 30;
+        const SHOWN: usize = 7;
+        let (mut turned, mut dirty) = (0, true);
+        let under = over_game.then(|| self.canvas.px.clone());
+        while !q2::QUIT.load(Relaxed) {
+            let first = at.saturating_sub(SHOWN / 2).min(rows.len().saturating_sub(SHOWN));
+            if dirty {
+                match &under { Some(px) => { self.canvas.px.copy_from_slice(px); self.canvas.dim(); } None => self.canvas.clear(PAGE) }
+                self.canvas.centre(46, true, title, INK);
+                for (i, name) in rows.iter().enumerate().skip(first).take(SHOWN) {
+                    let y = TOP + (i - first) as i32 * ROW;
+                    if i == at { self.canvas.rect(34, y - 5, W as i32 - 68, ROW - 3, LIT); }
+                    self.canvas.text(46, y + 14, false, &Canvas::fit(name, false, W as i32 - 92), if i == at { INK } else { SOFT });
+                }
+                self.show();
+                dirty = false;
+            }
+            for e in self.input.wait(100) {
+                match e {
+                    Event::Wheel(n) => {
+                        turned -= n;
+                        let steps = turned / 20;
+                        turned -= steps * 20;
+                        let to = (at as i32 + steps).clamp(0, rows.len() as i32 - 1) as usize;
+                        dirty |= to != at;
+                        at = to;
+                    }
+                    Event::Key(CENTRE, true) => return Some(at),
+                    Event::Key(RETURN, false) => return None,
+                    Event::Up(_, y) if y >= TOP - 5 => { let i = first + ((y - TOP + 5) / ROW) as usize; if i < rows.len() && i < first + SHOWN { return Some(i); } }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn play(&mut self, name: &str, path: &Path) {
+        self.message(&Canvas::fit(name, true, 300), "Loading...");
+        let cache = self.data.join("Unpacked");
+        let bundle = match library::prepare(path, &cache) { Ok(b) => b, Err(e) => return self.hold_message("Can't open this game", &e.to_string()) };
+        let saves = self.data.join("Saves").join(name);
+        let mut s = match Session::start(&bundle, &saves) { Ok(s) => s, Err(e) => return self.hold_message("Can't start this game", &e) };
+        eprintln!("playing {name} from {}", bundle.display());
+        let (mut seen, mut touch, mut clock, mut frames) = (0, None::<(i32, i32, bool)>, Instant::now(), 0);
+        loop {
+            if q2::QUIT.load(Relaxed) { s.quit(Duration::from_millis(1500)); return; }
+            if s.over() { break; }
+            let mut menu = false;
+            for e in self.input.wait(8) {
+                match e {
+                    Event::Wheel(n) => s.turn(n),
+                    Event::Key(CENTRE, d) => s.key(EappKey::Action, d),
+                    Event::Key(PLAY, d) => s.key(EappKey::Down, d),
+                    Event::Key(PREV, d) => s.key(EappKey::Left, d),
+                    Event::Key(NEXT, d) => s.key(EappKey::Right, d),
+                    Event::Key(RETURN, false) => s.tap(EappKey::Menu), // a long hold is Q2 Pod's quit
+                    Event::Down(x, y) => touch = Some((x, y, false)),
+                    Event::Move(x, y) => if let Some((x0, y0, _)) = touch {
+                        let (dx, dy) = (x - x0, y - y0);
+                        if dx.abs().max(dy.abs()) >= 28 {
+                            s.tap(if dx.abs() > dy.abs() { if dx > 0 { EappKey::Right } else { EappKey::Left } } else if dy > 0 { EappKey::Down } else { EappKey::Up });
+                            touch = Some((x, y, true));
+                        }
+                    },
+                    Event::Up(..) => { menu |= matches!(touch, Some((_, _, false))); touch = None; }
+                    _ => {}
+                }
+            }
+            s.tick();
+            let now = s.frames.load(Relaxed);
+            if now != seen {
+                frames += now.wrapping_sub(seen);
+                seen = now;
+                s.picture();
+                self.canvas.clear(0);
+                self.canvas.picture(&s.frame, self.fill);
+                self.show();
+            }
+            if clock.elapsed() >= Duration::from_secs(10) {
+                eprintln!("{:.1} frames a second", frames as f32 / clock.elapsed().as_secs_f32());
+                clock = Instant::now(); frames = 0;
+            }
+            if menu {
+                s.pause(true);
+                loop {
+                    let size = format!("Picture: {}", if self.fill { "fills the width" } else { "original size" });
+                    self.canvas.clear(0);
+                    self.canvas.picture(&s.frame, self.fill);
+                    match self.choose(&Canvas::fit(name, true, 300), &["Resume".into(), size, "Save and leave".into()], 0, true) {
+                        Some(1) => { self.fill = !self.fill; let _ = std::fs::write(self.data.join("fill"), if self.fill { "1" } else { "0" }); }
+                        Some(2) => { self.message("Saving...", ""); s.quit(Duration::from_secs(2)); return; }
+                        _ => break,
+                    }
+                }
+                seen = seen.wrapping_sub(1); // draw the game again
+                s.pause(false);
+            }
+        }
+        let crashed = s.crashed();
+        s.quit(Duration::ZERO);
+        if crashed { self.hold_message("The game stopped", "The details are in q2-ipg-emu.log on the card."); }
+    }
+
+    fn run(&mut self) {
+        let mut at = 0;
+        while !q2::QUIT.load(Relaxed) {
+            let games = library::scan(&self.games);
+            if games.is_empty() { return self.hold_message("No games yet", "Copy your decrypted iPod games (.ipg files or game folders) into .emuhub/ROMs/ipod on the card."); }
+            let names: Vec<String> = games.iter().map(|g| g.name.clone()).collect();
+            match self.choose("iPod Games", &names, at.min(names.len() - 1), false) {
+                Some(i) => { at = i; self.play(&names[i], &games[i].path); }
+                None => return,
+            }
+        }
+    }
+}
+
+fn bench(game: &Path, seconds: f64, shot: Option<&String>) -> Result<(), String> {
+    let tmp = std::env::temp_dir().join("q2-ipg-emu-bench");
+    let bundle = library::prepare(game, &tmp).map_err(|e| e.to_string())?;
+    let mut e = play::load(&bundle, &tmp.join("saves"))?;
+    let mut controls = e.take_controls().ok_or("no controls")?;
+    let start = Instant::now();
+    let (mut cycles, mut pressed) = (0u64, false);
+    while start.elapsed().as_secs_f64() < seconds && !e.is_halted() {
+        // press Centre now and then, so the test gets past title screens
+        let want = start.elapsed().as_millis() % 1500 < 150;
+        if want != pressed { pressed = want; if let Some(k) = controls.keys.get_mut(&EappKey::Action) { k(want); } }
+        e.run_cycles(100_000).map_err(|e| format!("game stopped: {e:#010x?}"))?;
+        cycles += 100_000;
+    }
+    let (took, n) = (start.elapsed().as_secs_f64(), e.frame_count());
+    let peak = std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")).unwrap_or("").replace("VmHWM:", "").trim().to_string();
+    println!("{n} game frames in {took:.1} s = {:.1} a second (30 is full speed); {:.1} million ARM instructions a second; peak memory {peak}", n as f64 / took, cycles as f64 / took / 1e6);
+    if let Some(path) = shot {
+        let mut px = Vec::new();
+        let (w, h) = (e.render_callback())(&mut px);
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for p in px { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]); }
+        std::fs::write(path, out).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn start(args: Vec<String>) -> i32 {
+    if args.get(1).is_some_and(|a| a == "--bench") {
+        let (Some(game), Some(Ok(secs))) = (args.get(2), args.get(3).map(|s| s.parse())) else { eprintln!("usage: q2-ipg-emu --bench GAME SECONDS [SHOT.ppm]"); return 2 };
+        return match bench(Path::new(game), secs, args.get(4)) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
+    }
+    let card = PathBuf::from(std::env::var_os("Q2_CARD_ROOT").unwrap_or_else(|| "/mnt/mmc".into()));
+    let (games, data) = (card.join(".emuhub/ROMs/ipod"), card.join(".emuhub/q2-ipg-emu"));
+    q2::log_to(&data);
+    q2::catch_term();
+    let _ = std::fs::create_dir_all(&games);
+    eprintln!("q2-ipg-emu {}", env!("CARGO_PKG_VERSION"));
+    let (panel, input) = match (q2::Panel::open(), q2::Input::open()) { (Ok(p), Ok(i)) => (p, i), (p, i) => { eprintln!("display {:?}, input {:?}", p.err(), i.err()); return 1 } };
+    let fill = std::fs::read_to_string(data.join("fill")).is_ok_and(|s| s.starts_with('1'));
+    App { panel, input, canvas: Canvas::new(), games, data, fill }.run();
+    0
+}
+
+#[cfg(not(target_arch = "mips"))]
+fn main() { std::process::exit(start(std::env::args().collect())); }
+
+/// The Q2 build has its own start code (q2/crt.c), which runs no .init_array,
+/// so std::env::args() is empty there: read argv here.
+#[cfg(target_arch = "mips")]
+#[no_mangle]
+pub extern "C" fn main(argc: i32, argv: *const *const std::os::raw::c_char) -> i32 {
+    start((0..argc as usize).map(|i| unsafe { std::ffi::CStr::from_ptr(*argv.add(i)) }.to_string_lossy().into_owned()).collect())
+}
+
+#[cfg(test)]
+mod tests;

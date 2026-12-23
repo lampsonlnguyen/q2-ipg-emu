@@ -1,0 +1,16 @@
+[package]
+license = "GPL-3.0-or-later"
+name = "litewheel-core"
+version = "0.1.0"
+authors = ["Daniel Prilik <danielprilik@gmail.com>"]
+edition = "2018"
+
+# Upstream's desktop-only features. Their code was not brought over; the
+# names stay so the core's cfg lines still mean "off".
+[features]
+gl-trace = []
+control = []
+
+[dependencies]
+log = { path = "../crates/log" }
+armv4t_emu = { path = "../vendor/armv4t_emu" }

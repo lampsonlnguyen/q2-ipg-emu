@@ -1,0 +1,50 @@
+name: Build iPod Games
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm zip unzip python3 python3-pil file curl squashfs-tools qemu-user
+      - run: rustup toolchain install 1.97.0 --profile minimal -c rust-src && rustup default 1.97.0
+      - name: Tests
+        run: cargo test --release --workspace
+      - name: Q2 V1.36 sysroot
+        run: |
+          set -euo pipefail
+          firmware=/tmp/q2-firmware-v136.zip
+          curl -fL --retry 3 'https://raw.githubusercontent.com/lampsonlnguyen/q2-diamond-crush/f7ce262e1680af897fc19edb28a6d20ebcacdedd/fw/Q2%20Firmware%20V1.36.zip' -o "$firmware"
+          git clone --depth 1 https://github.com/DiamondBond/q2-rockbox.git /tmp/q2-rockbox
+          cp /tmp/q2-rockbox/tools/shanlingq2/mksysroot.sh /tmp/mksysroot-v136.sh
+          sed -i 's/Q2 Firmware V1.32/Q2 Firmware V1.36/g' /tmp/mksysroot-v136.sh
+          sha=$(sha256sum "$firmware" | cut -d' ' -f1)
+          sed -i "s/154c17822d09be001be35c03d2d3488424dee195221790bd70864480d55b0f00/$sha/g" /tmp/mksysroot-v136.sh
+          sh /tmp/mksysroot-v136.sh "$firmware" "$HOME/.cache/q2/sysroot"
+      - name: Build for the Q2
+        run: sh tools/build-q2.sh
+      - name: Check the program
+        run: |
+          file dist/.ipg-emu/q2-ipg-emu | tee /tmp/kind
+          grep -E 'ELF 32-bit LSB.*MIPS.*ld-linux-mipsn8' /tmp/kind
+          readelf -h dist/.ipg-emu/q2-ipg-emu | grep Flags | tee /tmp/flags
+          grep -q nan2008 /tmp/flags
+          readelf -d dist/.ipg-emu/q2-ipg-emu | grep NEEDED
+          unzip -l dist/q2-ipg-emu.zip
+      - name: Run the ARM test program on emulated MIPS
+        run: |
+          sh homebrew/build.sh /tmp/demo
+          qemu-mipsel -cpu P5600 -L "$HOME/.cache/q2/sysroot" dist/.ipg-emu/q2-ipg-emu --bench /tmp/demo/Demo.ipg 20 /tmp/demo/q2.ppm
+          python3 -c "from PIL import Image; im = Image.open('/tmp/demo/q2.ppm'); assert im.size == (320, 240) and len(im.getcolors(99999)) > 100"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: q2-ipg-emu-card-app
+          path: |
+            dist/q2-ipg-emu.zip
+            /tmp/demo/Demo.ipg
+          if-no-files-found: error
