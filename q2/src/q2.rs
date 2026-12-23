@@ -31,10 +31,27 @@ pub fn log_to(dir: &Path) {
     if let Ok(file) = File::create(log) { unsafe { dup2(file.as_raw_fd(), 2); } }
 }
 
-pub struct Panel { fb: File, var: [u32; 40], mem: *mut u32, stride: usize, first: u32, shown: u32, pan: bool }
-
+/// `Q2_SCREEN_FILE`: write each screen there as a PPM instead (tests).
+pub enum Panel { Real(Fb), File(std::path::PathBuf) }
 impl Panel {
-    pub fn open() -> io::Result<Panel> {
+    pub fn open() -> io::Result<Panel> { match std::env::var_os("Q2_SCREEN_FILE") { Some(f) => Ok(Panel::File(f.into())), None => Fb::open().map(Panel::Real) } }
+    pub fn show(&mut self, c: &Canvas) {
+        match self {
+            Panel::Real(p) => p.show(c),
+            Panel::File(f) => {
+                let mut out = format!("P6\n{W} {H}\n255\n").into_bytes();
+                for p in &c.px { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]); }
+                let tmp = f.with_extension("new");
+                let _ = std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, &f));
+            }
+        }
+    }
+}
+
+pub struct Fb { fb: File, var: [u32; 40], mem: *mut u32, stride: usize, first: u32, shown: u32, pan: bool }
+
+impl Fb {
+    fn open() -> io::Result<Fb> {
         let fb = OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
         let (mut var, mut fix) = ([0u32; 40], [0u32; 17]);
         let odd = || io::Error::new(io::ErrorKind::Unsupported, "unexpected display");
@@ -50,7 +67,7 @@ impl Panel {
         let mem = unsafe { mmap(std::ptr::null_mut(), len, 3, 1, fb.as_raw_fd(), 0) };
         if mem as isize == -1 { return Err(io::Error::last_os_error()); }
         let pan = rows >= 2 * W as u32 && (front == 0 || front == W as u32);
-        Ok(Panel { fb, var, mem: mem as *mut u32, stride, first: front, shown: front, pan })
+        Ok(Fb { fb, var, mem: mem as *mut u32, stride, first: front, shown: front, pan })
     }
     pub fn show(&mut self, c: &Canvas) {
         let to = if self.pan { if self.shown == 0 { W as u32 } else { 0 } } else { self.shown };
@@ -68,7 +85,7 @@ impl Panel {
         ok
     }
 }
-impl Drop for Panel { fn drop(&mut self) { let first = self.first; if self.shown != first { self.flip(first); } } }
+impl Drop for Fb { fn drop(&mut self) { let first = self.first; if self.shown != first { self.flip(first); } } }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event { Key(u32, bool), Wheel(i32), Down(i32, i32), Move(i32, i32), Up(i32, i32) }

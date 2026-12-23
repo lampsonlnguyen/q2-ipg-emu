@@ -1,5 +1,6 @@
 //! One running game: the emulator on its own thread, controls from this one.
 use litewheel_core::gui::{RenderCallback, ScrollCallback, TakeControls};
+use crate::sound::Output;
 use litewheel_core::sys::eapp::{Eapp, EappAudioEventQueue, EappKey};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -11,7 +12,9 @@ pub struct Session {
     keys: std::collections::HashMap<EappKey, litewheel_core::gui::ButtonCallback>,
     scroll: Option<ScrollCallback>,
     render: RenderCallback,
+    touch: Box<dyn FnMut(Option<u8>) + Send>,
     sounds: EappAudioEventQueue,
+    output: Option<Output>,
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
@@ -31,16 +34,17 @@ pub fn load(bundle: &Path, saves: &Path) -> Result<Eapp, String> {
 }
 
 impl Session {
-    pub fn start(bundle: &Path, saves: &Path) -> Result<Session, String> {
+    pub fn start(bundle: &Path, saves: &Path, sound: bool) -> Result<Session, String> {
         let mut e = load(bundle, saves)?;
         e.set_frame_rate(Some(30.0));
         let controls = e.take_controls().ok_or("no controls")?;
         let (dead, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let mut s = Session {
-            keys: controls.keys, scroll: controls.wheel, render: e.render_callback(), sounds: e.audio_event_queue(),
+            keys: controls.keys, scroll: controls.wheel, render: e.render_callback(), sounds: e.audio_event_queue(), touch: e.wheel_touch_callback(), output: None,
             stop: e.stop_signal(), finished: e.finished_signal(), commits: e.save_commits(), frames: e.frame_seq(),
             dead: dead.clone(), paused: paused.clone(), frame: Vec::new(), wheel: 0, release: Vec::new(), thread: None,
         };
+        s.sound(sound);
         let stop = s.stop.clone();
         s.thread = Some(std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
             while !stop.load(Relaxed) && !e.is_halted() {
@@ -56,6 +60,7 @@ impl Session {
     pub fn key(&mut self, key: EappKey, down: bool) { if let Some(k) = self.keys.get_mut(&key) { k(down); } }
     /// A press long enough for the game to see at least one frame of it.
     pub fn tap(&mut self, key: EappKey) { self.key(key, true); self.release.push((key, Instant::now() + Duration::from_millis(110))); }
+    pub fn release_all(&mut self) { self.release.clear(); for k in self.keys.values_mut() { k(false); } self.finger(None); }
     /// `n`: Q2 wheel travel, 200 a turn, positive anticlockwise. The iPod has
     /// 96 detents a turn; what doesn't fill one is kept for next time.
     pub fn turn(&mut self, n: i32) {
@@ -69,9 +74,14 @@ impl Session {
         let due: Vec<_> = self.release.iter().filter(|r| r.1 <= now).map(|r| r.0).collect();
         self.release.retain(|r| r.1 > now);
         for k in due { self.key(k, false); }
-        self.sounds.lock().unwrap().clear(); // no sound output yet
+        let events: Vec<_> = self.sounds.lock().unwrap().drain(..).collect();
+        if let Some(o) = &self.output { for e in events { o.send(e); } }
     }
-    pub fn pause(&mut self, on: bool) { self.paused.store(on, Relaxed); }
+    pub fn pause(&mut self, on: bool) { self.paused.store(on, Relaxed); if let Some(o) = &self.output { o.pause(on); } }
+    /// Take the Q2's sound for the game, or give it back to the music.
+    pub fn sound(&mut self, on: bool) { if on != self.output.is_some() { self.output = None; if on { self.output = Output::start(); } } }
+    /// A finger on the wheel: 0 right, 64 top, anticlockwise; None when it lifts.
+    pub fn finger(&mut self, at: Option<u8>) { (self.touch)(at); }
     pub fn over(&self) -> bool { self.dead.load(Relaxed) || self.finished.load(Relaxed) }
     pub fn crashed(&self) -> bool { self.dead.load(Relaxed) && !self.finished.load(Relaxed) }
     /// Leave as an iPod does: press Menu so the game can save, wait for the
@@ -90,5 +100,6 @@ impl Session {
         }
         self.stop.store(true, Relaxed);
         if let Some(t) = self.thread.take() { let _ = t.join(); }
+        self.output = None;
     }
 }

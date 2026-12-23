@@ -66,3 +66,76 @@ fn picture_sizes() {
     c.picture(&frame, true);
     assert_eq!((c.px[W * 160], c.px[W * 5]), (0x123456, 0));
 }
+
+mod sound {
+    use crate::{media, sound::{Mixer, RATE}};
+    use litewheel_core::sys::eapp::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    /// A 440 Hz tone made with ffmpeg; None where that isn't installed.
+    fn tone(name: &str, args: &[&str]) -> Option<PathBuf> {
+        let p = super::temp(&name.replace('.', "-")).join(name);
+        Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=440:duration=2:sample_rate=32000"]).args(args).arg(&p).status().ok()?.success().then_some(p)
+    }
+    fn event(kind: u32, index: u32, path: Option<PathBuf>) -> EappAudioEvent { EappAudioEvent { frame: 0, resource_type: kind, resource_index: index, host_path: path, rate: 1.0, volume: 1.0 } }
+    /// (rising crossings a second, loudest sample) of the left channel
+    fn measure(m: &mut Mixer, seconds: f32) -> (f32, i16) {
+        let mut out = vec![0i16; (RATE as f32 * seconds) as usize / 512 * 1024];
+        for part in out.chunks_exact_mut(1024) { m.render(part, 1.0, false, false); }
+        let left: Vec<i16> = out.iter().step_by(2).copied().collect();
+        (left.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count() as f32 / seconds, left.iter().map(|s| s.saturating_abs()).max().unwrap())
+    }
+
+    #[test]
+    fn every_kind_of_file_plays_at_its_pitch() {
+        for (name, args) in [("a.wav", &["-c:a", "pcm_s16le"][..]), ("b.wav", &["-c:a", "pcm_u8"]), ("c.wav", &["-c:a", "adpcm_ima_wav"]), ("d.wav", &["-c:a", "adpcm_ima_wav", "-ac", "2"]),
+            ("e.m4a", &["-c:a", "aac"]), ("f.m4a", &["-c:a", "aac", "-ac", "2", "-ar", "44100"]), ("g.aac", &["-c:a", "aac"])] {
+            let Some(p) = tone(name, args) else { return };
+            for kind in [AUDIO_EVENT_VOICE, AUDIO_EVENT_MUSIC] {
+                let mut m = Mixer::default();
+                m.event(&event(kind, 0, Some(p.clone())));
+                let (hz, loud) = measure(&mut m, 1.5);
+                assert!((hz - 440.0).abs() < 8.0 && loud > 1500, "{name}: {hz} Hz, {loud}");
+                measure(&mut m, 1.0);
+                assert_eq!(measure(&mut m, 0.2).1, 0, "{name} should have ended");
+            }
+        }
+    }
+    #[test]
+    fn music_repeats_pauses_and_stops() {
+        let Some(p) = tone("loop.m4a", &["-c:a", "aac"]) else { return };
+        let mut m = Mixer::default();
+        m.event(&event(AUDIO_EVENT_MUSIC, 1, Some(p)));
+        assert!((measure(&mut m, 5.0).0 - 440.0).abs() < 12.0);
+        m.event(&event(AUDIO_EVENT_MUSIC_PAUSE, 1, None));
+        assert_eq!(measure(&mut m, 0.3).1, 0);
+        m.event(&event(AUDIO_EVENT_MUSIC_PAUSE, 0, None));
+        assert!(measure(&mut m, 0.3).1 > 1500);
+        m.event(&event(AUDIO_EVENT_MUSIC_STOP, 0, None));
+        assert_eq!(measure(&mut m, 0.3).1, 0);
+    }
+    #[test]
+    fn a_voice_is_replaced_and_stopped_by_its_number() {
+        let Some(p) = tone("voice.wav", &["-c:a", "pcm_s16le"]) else { return };
+        let mut m = Mixer::default();
+        for _ in 0..5 { m.event(&event(AUDIO_EVENT_VOICE, 7, Some(p.clone()))); }
+        let one = measure(&mut m, 0.3).1;
+        assert!(one < 6000, "five voices at once: {one}");
+        m.event(&event(AUDIO_EVENT_VOICE_STOP, 7, None));
+        assert_eq!(measure(&mut m, 0.2).1, 0);
+    }
+    #[test]
+    fn damaged_files_are_only_silent() {
+        let Some(p) = tone("bad.m4a", &["-c:a", "aac"]) else { return };
+        let good = std::fs::read(&p).unwrap();
+        let mut x = 7u32;
+        for _ in 0..300 {
+            let mut d = good.clone();
+            for _ in 0..8 { x ^= x << 13; x ^= x >> 17; x ^= x << 5; let i = x as usize % d.len(); d[i] = (x >> 9) as u8; }
+            d.truncate(d.len() - x as usize % 2000);
+            media::wav(&d);
+            if let Some(mut a) = media::Aac::open(std::sync::Arc::new(d)) { let mut out = Vec::new(); while a.more(&mut out) && out.len() < 1 << 20 {} }
+        }
+    }
+}

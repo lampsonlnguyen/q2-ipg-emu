@@ -2,7 +2,7 @@
 
 An emulator for iPod click-wheel games on the Shanling Q2 running [Q2 Pod](https://github.com/DiamondBond/q2-pod). It runs the original game program, so a game plays as it was made. You supply your own games; none are included.
 
-> **Status: first build.** It has not run on a real Q2 and has not been tried with a commercial game yet. There is no sound yet. Speed on the Q2 is unknown: see [Speed test](#speed-test).
+> **Status: complete but untested on hardware.** The app, the ARM-to-MIPS recompiler and the sound code pass their tests on a computer and on emulated MIPS. It has not run on a real Q2, and no commercial game has been tried in it yet.
 
 ## Install
 
@@ -12,23 +12,31 @@ An emulator for iPod click-wheel games on the Shanling Q2 running [Q2 Pod](https
 
 **Only decrypted games run.** A copy straight from iTunes is locked with FairPlay; the app says so and leaves it alone. This project doesn't remove that lock or hold keys.
 
+A picture beside a game with the same name (`PAC-MAN.jpg` or `.png` for `PAC-MAN.ipg`) is used as its cover. Without one, the artwork inside the `.ipg` is used, then a plain tile.
+
 ## Controls
 
-| Q2 | iPod |
-| --- | --- |
-| Click wheel | Click wheel |
-| Centre | Centre |
-| Return | Menu |
-| Previous / Next | Previous / Next |
-| Play/Pause | Play/Pause |
-| Swipe | The button on that side of the wheel |
-| Tap the screen | Resume, picture size, save and leave |
+| Q2 | In the list | In a game |
+| --- | --- | --- |
+| Click wheel | Browse | Click wheel |
+| Centre | Play | Centre |
+| Return | Leave | Menu |
+| Previous / Next | Browse | Previous / Next |
+| Play/Pause | | Play/Pause |
+| Swipe | Browse | The button on that side |
+| Tap the screen | Choose | Options |
 
-Holding Return quits, as in every Q2 Pod game; saves are written first.
+**Hold Return and Centre together** for about a second to quit from anywhere; saves are written first.
 
-Saves are in `.emuhub/q2-ipg-emu/Saves/`, unpacked `.ipg` files in `.emuhub/q2-ipg-emu/Unpacked/`. The log of each run is `.emuhub/q2-ipg-emu/q2-ipg-emu.log`, with the run before beside it.
+Options, while playing:
 
-## Speed test
+- **Sound:** the game's (your music pauses and carries on when you leave), or your music. Needs Q2 Pod's `audio2`.
+- **Picture:** original size, or filling the width.
+- **Wheel:** *turn and click* for most games. *Touch* is for games that read where the finger rests on the wheel: a finger on the screen, or a held side button, then counts as touching that part of the wheel. Kept for each game.
+
+Everything the app writes is in `.emuhub/q2-ipg-emu/`: `Saves/`, `Settings/`, `Covers/` and `Unpacked/` (both can be deleted; they are made again), and `q2-ipg-emu.log` with the run before beside it.
+
+## Speed
 
 While a game runs, the log gets a frames-a-second line every 10 seconds (30 is full speed). From a shell on the Q2:
 
@@ -36,16 +44,24 @@ While a game runs, the log gets a frames-a-second line every 10 seconds (30 is f
 /mnt/mmc/.ipg-emu/q2-ipg-emu --bench "/mnt/mmc/.emuhub/ROMs/ipod/GAME.ipg" 20
 ```
 
-It runs without a speed limit and prints frames and ARM instructions a second, and peak memory.
+It runs without a speed limit and prints frames and ARM instructions a second. Put `LITEWHEEL_JIT=0` in front to run without the recompiler: slower, and the way to tell whether a problem is the recompiler's.
 
 ## How it works
 
 - `core/`: loads the game, runs its ARM code and stands in for the iPod's graphics, files and input. From [litewheel](https://github.com/JonaszPotoniec/litewheel) (commit `48736ed`), a fork of [fliwheel](https://github.com/xXJSONDeruloXx/fliwheel), which grew out of [clicky](https://github.com/daniel5151/clicky).
-- `vendor/armv4t_emu/`: the ARM interpreter (MIT).
-- `q2/`: the Q2 app: display, input, game list, `.ipg` reader.
-- `homebrew/`: a small original test program in the iPod's format, for testing without a game.
+- `crates/a2m/`: the recompiler. It turns the game's ARM and Thumb code into MIPS32r2 code a block at a time, keeps ARM's registers in MIPS registers, works out flags only when something reads them, and jumps from block to block directly. What it leaves out goes to the interpreter.
+- `vendor/armv4t_emu/`: the ARM interpreter (MIT), the recompiler's reference.
+- `q2/`: the Q2 app: display, input, Cover Flow, sound, `.ipg` reader.
+- `vendor/faad2/` (AAC) and `vendor/stb/` (pictures).
+- `homebrew/`: small original programs in the iPod's format, for testing without a game.
 
-Changes to the core for the Q2: 32-bit atomics (MIPS32 has no 64-bit ones), memory claimed only as a game uses it (it filled 128 MB at the start, all the Q2 has), no outside crates, and the FairPlay, tracing and remote-control modules left out.
+Changes to the core for the Q2: 32-bit atomics (MIPS32 has no 64-bit ones), memory claimed only as a game uses it (it filled 128 MB at the start, all the Q2 has), no outside crates, a screen drawn straight to the display no longer stays on its first frame, Thumb entry points, and the FairPlay, tracing and remote-control modules left out.
+
+## Tests
+
+- Random ARM and Thumb programs run in the interpreter and, recompiled, in a small MIPS simulator; registers, flags, memory and instruction counts must match (`A2M_SEEDS=60000 cargo test --release -p a2m --features sim`).
+- CI runs the `homebrew/` programs on emulated MIPS with and without the recompiler; every picture must be the same.
+- `Q2_SCREEN_FILE=out.ppm Q2_CARD_ROOT=DIR q2-ipg-emu` runs the whole app on a computer, taking input on its socket.
 
 ## Build
 
@@ -56,4 +72,4 @@ sh tools/build-q2.sh                  # dist/q2-ipg-emu.zip; needs the Q2 sysroo
 
 ## Licence
 
-GPL-3.0-or-later ([LICENSE](LICENSE)), as litewheel. The interface font is DejaVu Sans Bold ([licence](q2/FONT-LICENSE)). Not affiliated with Apple or Shanling.
+GPL-3.0-or-later ([LICENSE](LICENSE)), as litewheel. AAC decoding is [FAAD2](https://github.com/knik0/faad2) (GPL-2.0-or-later): code from FAAD2 is copyright (c) Nero AG, www.nero.com. Pictures are read with [stb_image](https://github.com/nothings/stb) (public domain). The interface font is DejaVu Sans Bold ([licence](q2/FONT-LICENSE)). Not affiliated with Apple or Shanling.

@@ -1,5 +1,6 @@
 name=iPod Games
 game=1
 gameview=1
+audio=2
 wifi=0
 relocatable=1

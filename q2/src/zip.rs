@@ -63,6 +63,8 @@ impl Zip {
         Ok(data)
     }
 
+    pub fn find(&self, name: &str) -> Option<usize> { self.entries.iter().position(|e| e.name.rsplit('/').next() == Some(name)) }
+
     /// Write every file under `to`. Names that would leave it are refused.
     pub fn unpack(&mut self, to: &Path) -> io::Result<()> {
         for i in 0..self.entries.len() {

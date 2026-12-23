@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build dist/q2-ipg-emu.zip for the Q2. Needs rustc with rust-src, clang, lld
-# and the Q2's sysroot (glibc 2.28) at $SYSROOT.
+# the Q2's sysroot (glibc 2.28) at $SYSROOT, and glibc's MIPS headers at
+# $Q2_HEADERS (Debian and Ubuntu: libc6-dev-mipsel-cross).
 set -eu
 cd "$(dirname "$0")/.."
 SYSROOT=${SYSROOT:-$HOME/.cache/q2/sysroot}
@@ -28,7 +29,7 @@ t.update({
 t.pop("link-self-contained", None)
 json.dump(t, open(sys.argv[2], "w"), indent=1)
 P
-clang --target=mipsel-linux-gnu -march=mips32r2 -mabi=32 -mfp64 -mnan=2008 -mabs=2008 -O2 -c q2/crt.c -o "$out/crt.o"
+clang --target=mipsel-linux-gnu -march=mips32r2 -mabi=32 -mfp64 -mnan=2008 -mabs=2008 -O2 -c q2/c/crt.c -o "$out/crt.o"
 extra=
 if rustc -Z help 2>/dev/null | grep -q json-target-spec || cargo -Z help 2>/dev/null | grep -q json-target-spec; then extra="-Z json-target-spec"; fi
 RUSTFLAGS="-C link-arg=$out/crt.o -C link-arg=-L$out/lib -C link-arg=-e -C link-arg=__start -C link-arg=--dynamic-linker=/lib/ld-linux-mipsn8.so.1 -C link-arg=--hash-style=sysv -C link-arg=--allow-shlib-undefined -C link-arg=$SYSROOT/lib/ld-linux-mipsn8.so.1" \
@@ -36,6 +37,6 @@ RUSTFLAGS="-C link-arg=$out/crt.o -C link-arg=-L$out/lib -C link-arg=-e -C link-
 bin=target/mipsel-q2-linux-gnu/release/q2-ipg-emu
 card=dist/.ipg-emu; rm -rf dist; mkdir -p "$card"
 cp "$bin" "$card/q2-ipg-emu"; llvm-strip "$card/q2-ipg-emu" 2>/dev/null || "$(ls -d /usr/lib/llvm-*/bin | tail -1)/llvm-strip" "$card/q2-ipg-emu"
-cp card/q2app LICENSE "$card/"; cp q2/FONT-LICENSE "$card/"
+cp card/q2app LICENSE "$card/"; cp q2/FONT-LICENSE "$card/"; cp vendor/faad2/COPYING "$card/FAAD2-LICENSE"
 python3 tools/icons.py "$card"
 (cd dist && zip -qr q2-ipg-emu.zip .ipg-emu)

@@ -5,6 +5,7 @@
 //! stop. On other computers the translated code can run in the MIPS simulator
 //! (`LITEWHEEL_JIT=sim`, feature `sim`) for tests.
 use super::*;
+#[allow(unused_imports)] // each machine below uses its own few
 use a2m::{Arena, Jit, Machine, State, Why};
 
 #[cfg(target_arch = "mips")]

@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm zip unzip python3 python3-pil file curl squashfs-tools qemu-user
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm zip unzip python3 python3-pil file curl squashfs-tools qemu-user libc6-dev-mipsel-cross ffmpeg
       - run: rustup toolchain install 1.97.0 --profile minimal -c rust-src && rustup default 1.97.0
       - name: Tests
         run: |

@@ -62,4 +62,20 @@ pub fn prepare(game: &Path, cache: &Path) -> io::Result<PathBuf> {
     bundle_in(&to).ok_or_else(none)
 }
 
+/// The picture for a game: one beside it with the same name, or iTunes' own
+/// from the package.
+pub fn artwork(game: &Path) -> Option<Vec<u8>> {
+    let base = if game.is_dir() { game.to_path_buf() } else { game.with_extension("") };
+    for ext in ["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"] {
+        let mut p = base.clone().into_os_string();
+        p.push(".");
+        p.push(ext);
+        if let Ok(d) = fs::read(PathBuf::from(p)) { return Some(d); }
+    }
+    if game.is_dir() { return ["iTunesArtwork", "../iTunesArtwork"].iter().find_map(|n| fs::read(bundle_in(game)?.join(n)).ok()); }
+    let mut zip = Zip::open(game).ok()?;
+    let i = zip.find("iTunesArtwork")?;
+    zip.read(i).ok()
+}
+
 fn is_program(name: &str) -> bool { !name.starts_with('.') && name.to_ascii_lowercase().ends_with(".bin") }
