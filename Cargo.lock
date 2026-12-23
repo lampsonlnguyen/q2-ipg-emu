@@ -31,7 +31,7 @@ version = "0.4.99"
 
 [[package]]
 name = "q2-ipg-emu"
-version = "0.2.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "litewheel-core",
  "log",

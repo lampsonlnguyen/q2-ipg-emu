@@ -2,6 +2,7 @@ name: Build iPod Games
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -85,3 +86,26 @@ jobs:
             dist/q2-ipg-emu.zip
             /tmp/demo/Demo.ipg
           if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          name: q2-ipg-emu-card-app
+          path: out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          grep -qx "version = \"${TAG#v}\"" q2/Cargo.toml
+          app=$(find out -name q2-ipg-emu.zip); demo=$(find out -name Demo.ipg)
+          unzip -l "$app" | grep -q '\.ipg-emu/q2-ipg-emu$'
+          pre=""; case "$TAG" in *-*) pre=--prerelease;; esac
+          gh release create "$TAG" "$app" "$demo" --verify-tag $pre --title "iPod Games ${TAG#v}" --notes-file RELEASE_NOTES.md
