@@ -1780,6 +1780,12 @@ impl Eapp {
         self.halted
     }
 
+    /// The game is steered by a finger resting on the wheel and refuses clicks
+    /// (Ms. PAC-MAN's tutorial: "Touch to control", "Don't press").
+    pub fn steers_by_touch(&self) -> bool {
+        self.metadata.title == "14004"
+    }
+
     /// Frames the game has finished since it started.
     pub fn frame_count(&self) -> u64 {
         self.frame_counter
@@ -3234,9 +3240,10 @@ impl Eapp {
         // build (the purchased copies on a player) draws through the retail
         // renderer, which needs no tuning: live GL left them flipped or black.
         // `FLIWHEEL_EAPP_GL_MODEL=live|retail` overrides.
-        // PAC-MAN (AAAAA) is better there too: the battery's colour, the row its
-        // sprites are read from, and half as much time again.
-        !is_scene_title(&self.metadata.title) || self.metadata.title == "AAAAA"
+        // PAC-MAN (AAAAA) and Ms. PAC-MAN (14004) are better there too: the
+        // battery's colour, her blue backgrounds, the row his sprites are read
+        // from, and half as much time again.
+        !is_scene_title(&self.metadata.title) || matches!(self.metadata.title.as_str(), "AAAAA" | "14004")
     }
 
     #[allow(dead_code)]

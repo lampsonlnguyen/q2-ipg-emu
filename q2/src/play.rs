@@ -15,6 +15,8 @@ pub struct Session {
     touch: Box<dyn FnMut(Option<u8>) + Send>,
     sounds: EappAudioEventQueue,
     output: Option<Output>,
+    /// What the wheel should do until the player chooses: see `Eapp::steers_by_touch`.
+    pub by_touch: bool,
     leave: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -41,6 +43,7 @@ impl Session {
         let controls = e.take_controls().ok_or("no controls")?;
         let (dead, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let mut s = Session {
+            by_touch: e.steers_by_touch(),
             keys: controls.keys, scroll: controls.wheel, render: e.render_callback(), sounds: e.audio_event_queue(), touch: e.wheel_touch_callback(), output: None,
             stop: e.stop_signal(), finished: e.finished_signal(), leave: e.leave_signal(), commits: e.save_commits(), frames: e.frame_seq(),
             dead: dead.clone(), paused: paused.clone(), frame: Vec::new(), wheel: 0, release: Vec::new(), thread: None,

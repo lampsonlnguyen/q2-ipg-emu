@@ -34,7 +34,7 @@ Options, while playing:
 - **Picture:** original size, or filling the width.
 - **Wheel:** *turn and click* for most games. *Touch* is for games that read where the finger rests on the wheel: a finger on the screen, or a held side button, then counts as touching that part of the wheel. Kept for each game.
 
-Everything the app writes is in `.emuhub/q2-ipg-emu/`: `Saves/`, `Settings/`, `Covers/` and `Unpacked/` (both can be deleted; they are made again), and `q2-ipg-emu.log` with the run before beside it.
+Everything the app writes is in `.emuhub/q2-ipg-emu/`: `Saves/`, `Games/` (each game's wheel setting), `Covers/` and `Unpacked/` (both can be deleted; they are made again), and `q2-ipg-emu.log` with the run before beside it.
 
 ## Speed
 

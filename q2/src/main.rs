@@ -31,18 +31,18 @@ const SOFT: u32 = 0x9aa3b2;
 const PAGE: u32 = 0x14171d;
 const LIT: u32 = 0x2f6fde;
 
-/// Kept for all games (`settings`) and for one (`Settings/<game>`), as "key=value" lines.
+/// Kept for all games (`settings`) and for one (`Games/<game>`; a card can't hold both `settings` and `Settings`), as "key=value" lines.
 #[derive(Clone, Copy, PartialEq)]
 struct Options { fill: bool, sound: bool, touch: bool }
 impl Options {
     fn read(data: &Path, name: &str) -> Options {
         let has = |f: PathBuf, line: &str| std::fs::read_to_string(f).unwrap_or_default().lines().any(|l| l.trim() == line);
-        Options { fill: has(data.join("settings"), "picture=fill"), sound: !has(data.join("settings"), "sound=music"), touch: has(data.join("Settings").join(name), "wheel=touch") }
+        Options { fill: has(data.join("settings"), "picture=fill"), sound: !has(data.join("settings"), "sound=music"), touch: has(data.join("Games").join(name), "wheel=touch") }
     }
     fn write(&self, data: &Path, name: &str) {
         let _ = std::fs::write(data.join("settings"), format!("picture={}\nsound={}\n", if self.fill { "fill" } else { "original" }, if self.sound { "game" } else { "music" }));
-        let _ = std::fs::create_dir_all(data.join("Settings"));
-        let _ = std::fs::write(data.join("Settings").join(name), format!("wheel={}\n", if self.touch { "touch" } else { "turn" }));
+        let _ = std::fs::create_dir_all(data.join("Games"));
+        let _ = std::fs::write(data.join("Games").join(name), format!("wheel={}\n", if self.touch { "touch" } else { "turn" }));
     }
 }
 
@@ -141,6 +141,7 @@ impl App {
         let saves = self.data.join("Saves").join(name);
         let mut opt = Options::read(&self.data, name);
         let mut s = match Session::start(&bundle, &saves, opt.sound) { Ok(s) => s, Err(e) => return self.hold_message("Can't start this game", &e) };
+        if !self.data.join("Games").join(name).exists() { opt.touch = s.by_touch; }
         eprintln!("playing {name} from {}", bundle.display());
         let (mut seen, mut touch, mut clock, mut frames) = (0, None::<(i32, i32, bool)>, Instant::now(), 0);
         let mut held: Vec<u32> = Vec::new();
