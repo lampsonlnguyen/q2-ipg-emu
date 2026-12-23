@@ -65,6 +65,9 @@ Changes to the core for the Q2: shapes are filled along rows in whole numbers in
 - `tools/sound-test.py` runs the whole app with a stand-in for Q2 Pod's sound hand-over and records what reaches the headphone output. CI does it with the Q2 build and the Q2's own alsa-lib, and checks the Demo's notes.
 - `Q2_SCREEN_FILE=out.ppm Q2_CARD_ROOT=DIR q2-ipg-emu` runs the whole app on a computer, taking input on its socket.
 
+## Games
+- [Download here](https://drive.google.com/drive/u/0/folders/1z4NV7TpBapqLZOeuMw_dIrMEJ_SHp7DJ)
+
 ## Build
 
 ```sh
