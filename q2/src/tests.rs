@@ -35,21 +35,20 @@ fn encrypted_copy_is_refused_and_not_unpacked() {
 #[test]
 fn the_list_knows_what_can_run() {
     use library::State::*;
-    let (d, own) = (temp("states"), temp("states-own"));
+    let d = temp("states");
     let add = |name: &str, data: Vec<u8>| { let p = d.join(name); std::fs::write(&p, data).unwrap(); library::state(&p) };
     assert_eq!(add("Open.ipg", stored_zip(&[("Executables/a.bin", b"eapp1234")])), Ready);
     assert_eq!(add("Locked.ipg", stored_zip(&[("Payload/Executables/a.bin", b"\x91\x02garbage"), ("Data/x", b"hi")])), Locked);
     assert_eq!(add("Empty.ipg", stored_zip(&[("Data/x", b"hi")])), Damaged);
     assert_eq!(add("Noise.ipg", vec![7; 5000]), Damaged);
     assert_eq!(add("Cut.ipg", stored_zip(&[("Executables/a.bin", b"eapp1234")])[..40].to_vec()), Damaged);
-    for (at, name, head) in [(&d, "Folder", &b"eapp"[..]), (&d, "Shut", b"\x01\x02\x03\x04"), (&own, "Brick Rally", b"eapp"), (&own, "open", b"eapp")] {
+    for (at, name, head) in [(&d, "Folder", &b"eapp"[..]), (&d, "Shut", b"\x01\x02\x03\x04")] {
         std::fs::create_dir_all(at.join(name).join("Executables")).unwrap();
         std::fs::write(at.join(name).join("Executables/a.bin"), head).unwrap();
     }
     assert_eq!((library::state(&d.join("Folder")), library::state(&d.join("Shut"))), (Ready, Locked));
-    let all = library::all(&d, &own);
-    assert_eq!(all.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Brick Rally", "Cut", "Empty", "Folder", "Locked", "Noise", "Open", "Shut"]);
-    assert_eq!(library::all(&d.join("nowhere"), &own).len(), 2);
+    let all = library::scan(&d);
+    assert_eq!(all.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Cut", "Empty", "Folder", "Locked", "Noise", "Open", "Shut"]);
 }
 #[test]
 fn plain_copy_is_unpacked_once() {

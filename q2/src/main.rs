@@ -46,7 +46,7 @@ impl Options {
     }
 }
 
-struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, games: PathBuf, own: PathBuf, data: PathBuf }
+struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, games: PathBuf, data: PathBuf }
 
 impl App {
     fn show(&mut self) { self.panel.show(&self.canvas); }
@@ -224,7 +224,7 @@ impl App {
         let last = self.data.join("last");
         let mut covers = covers::Covers::new(self.data.join("Covers"));
         while !q2::QUIT.load(Relaxed) {
-            let games = library::all(&self.games, &self.own);
+            let games = library::scan(&self.games);
             if games.is_empty() { return self.hold_message("No games yet", "Copy your decrypted iPod games (.ipg files or game folders) into .emuhub/ROMs/ipod on the card."); }
             let was = std::fs::read_to_string(&last).unwrap_or_default();
             let at = games.iter().position(|g| g.name == was.trim()).unwrap_or(0);
@@ -330,10 +330,8 @@ fn start(args: Vec<String>) -> i32 {
     q2::catch_term();
     let _ = std::fs::create_dir_all(&games);
     eprintln!("q2-ipg-emu {}", env!("CARGO_PKG_VERSION"));
-    // the games that come with the app are beside its program
-    let own = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("Games"))).unwrap_or_default();
     let (panel, input) = match (q2::Panel::open(), q2::Input::open()) { (Ok(p), Ok(i)) => (p, i), (p, i) => { eprintln!("display {:?}, input {:?}", p.err(), i.err()); return 1 } };
-    App { panel, input, canvas: Canvas::new(), games, own, data }.run();
+    App { panel, input, canvas: Canvas::new(), games, data }.run();
     0
 }
 

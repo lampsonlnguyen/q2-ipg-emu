@@ -25,16 +25,6 @@ fn bundle_in(dir: &Path) -> Option<PathBuf> {
     fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.join("Executables").is_dir())
 }
 
-/// The games in the player's folder and those that come with the app; the
-/// player's own copy wins over one of the same name.
-pub fn all(dir: &Path, own: &Path) -> Vec<Game> {
-    let mut games = scan(dir);
-    let more: Vec<Game> = scan(own).into_iter().filter(|o| !games.iter().any(|g| g.name.eq_ignore_ascii_case(&o.name))).collect();
-    games.extend(more);
-    games.sort_by_key(|g| g.name.to_lowercase());
-    games
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State { Ready, Locked, Damaged }
 /// Whether a game can run, from the first bytes of its program.

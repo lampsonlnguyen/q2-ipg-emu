@@ -18,8 +18,6 @@ jobs:
         run: |
           cargo test --release --workspace
           A2M_SEEDS=4000 cargo test --release -p a2m --features sim
-          cc -O2 -fsanitize=address,undefined -fno-strict-aliasing -Wall -Wextra -Werror homebrew/bricks-test.c -o /tmp/bricks-test
-          for n in 1 2 3 4; do /tmp/bricks-test $n; done
       - name: Q2 V1.36 sysroot
         run: |
           set -euo pipefail
@@ -52,8 +50,7 @@ jobs:
           readelf -h dist/.ipg-emu/q2-ipg-emu | grep Flags | tee /tmp/flags
           grep -q nan2008 /tmp/flags
           readelf -d dist/.ipg-emu/q2-ipg-emu | grep NEEDED
-          unzip -l dist/q2-ipg-emu.zip | tee /tmp/zip
-          grep -q '.ipg-emu/Games/Brick Rally/Executables/bricks.bin' /tmp/zip
+          unzip -l dist/q2-ipg-emu.zip
       - name: Run the ARM test programs on emulated MIPS, interpreted and recompiled
         run: |
           sh homebrew/build.sh /tmp/demo
@@ -68,15 +65,6 @@ jobs:
             cmp /tmp/a.txt /tmp/b.txt
             echo "$g: same pictures. $(run -E LITEWHEEL_JIT=0 $app --bench /tmp/demo/$g 10) // $(run $app --bench /tmp/demo/$g 10)"
           done
-          # Brick Rally, played: served, moved, paused
-          rally="dist/.ipg-emu/Games/Brick Rally"
-          export LITEWHEEL_EAPP_INPUT_SCRIPT="action:10-12,action:30-32,wheel=3:40-60,wheel=-4:70-90,right:120-140,left:150-190,action:200-202,menu:260-262"
-          run -E LITEWHEEL_JIT=0 $app --trace "$rally" 300 > /tmp/a.txt
-          run $app --trace "$rally" 300 > /tmp/b.txt
-          test "$(sort -k2 -u /tmp/a.txt | wc -l)" -gt 60
-          cmp /tmp/a.txt /tmp/b.txt
-          unset LITEWHEEL_EAPP_INPUT_SCRIPT
-          echo "Brick Rally: same pictures. $(run $app --bench "$rally" 10)"
           X
           if sh /tmp/check.sh > /tmp/run.log 2>&1; then
             while read -r line; do echo "::notice::$line"; done < /tmp/run.log
