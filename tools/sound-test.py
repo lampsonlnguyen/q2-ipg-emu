@@ -13,6 +13,8 @@ game, out, seconds = a[0], a[1], float(a[2])
 keys = [(float(t), int(k)) for t, k in (x.split(':') for x in opt.get('keys', '').split())]
 root = tempfile.mkdtemp(); card = root + '/card'; roms = card + '/.emuhub/ROMs/ipod'
 os.makedirs(roms); shutil.copy(game, roms)
+# the list opens at the game played last: not at the one that comes with the app
+os.makedirs(card + '/.emuhub/q2-ipg-emu'); open(card + '/.emuhub/q2-ipg-emu/last', 'w').write(os.path.splitext(os.path.basename(game))[0])
 if opt.get('saves'): shutil.copytree(opt['saves'], card + '/.emuhub/q2-ipg-emu/Saves')
 fifo = root + '/pcm'; os.mkfifo(fifo)
 with open(root + '/asound.conf', 'w') as f:

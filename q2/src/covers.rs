@@ -1,5 +1,5 @@
 //! Cover Flow: the games' pictures, turning past as the wheel moves.
-use crate::library::{self, Game};
+use crate::library::{self, Game, State};
 use crate::screen::{mix, Canvas, H, W};
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
@@ -58,9 +58,25 @@ fn tile(name: &str) -> Vec<u32> {
     (0..SIDE).flat_map(|y| c.px[y * W..y * W + SIDE].to_vec()).collect()
 }
 
-pub struct Covers { have: HashMap<PathBuf, Vec<u32>>, cache: PathBuf }
+/// A padlock on a dark disc, (cx, cy) its middle: smooth edges from distances.
+fn padlock(c: &mut Canvas, cx: i32, cy: i32) {
+    let on = |d: f32| (d.clamp(-0.5, 0.5) * -256.0 + 128.0) as u32; // inside is negative
+    for dy in -19..=19i32 { for dx in -19..=19i32 {
+        let (x, y) = (dx as f32, dy as f32);
+        let p = &mut c.px[(cy + dy) as usize * W + (cx + dx) as usize];
+        *p = mix(*p, 0x0b0d12, on(x.hypot(y) - 17.0) * 7 / 8);
+        let body = (x.abs() - 7.0).max((y - 4.0).abs() - 5.5);
+        let bow = if y < -4.0 { (x.hypot(y + 4.0) - 4.7).abs() - 1.3 } else { ((x.abs() - 4.7).abs() - 1.3).max(y) };
+        *p = mix(*p, 0xf6d04c, on(body.min(bow)));
+        *p = mix(*p, 0x0b0d12, on((x.hypot(y - 3.0) - 1.9).min((x.abs() - 0.8).max((y - 5.0).abs() - 2.5))));
+    } }
+}
+
+pub struct Covers { have: HashMap<PathBuf, Vec<u32>>, states: HashMap<PathBuf, State>, cache: PathBuf }
 impl Covers {
-    pub fn new(cache: PathBuf) -> Covers { let _ = std::fs::create_dir_all(&cache); Covers { have: HashMap::new(), cache } }
+    pub fn new(cache: PathBuf) -> Covers { let _ = std::fs::create_dir_all(&cache); Covers { have: HashMap::new(), states: HashMap::new(), cache } }
+    /// Looked at once, when its cover is first needed.
+    pub fn state(&mut self, g: &Game) -> State { *self.states.entry(g.path.clone()).or_insert_with(|| library::state(&g.path)) }
     fn load(&self, g: &Game) -> Vec<u32> {
         let stamp = |p: &Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         let beside: u64 = ["png", "jpg", "jpeg"].iter().map(|e| stamp(&PathBuf::from(format!("{}.{e}", if g.path.is_dir() { g.path.clone() } else { g.path.with_extension("") }.display())))).max().unwrap_or(0);
@@ -77,6 +93,7 @@ impl Covers {
             if !self.have.contains_key(&g.path) {
                 if self.have.len() > 24 { let keep: Vec<_> = games.iter().enumerate().filter(|(k, _)| k.abs_diff(at) <= 6).map(|(_, g)| g.path.clone()).collect(); self.have.retain(|p, _| keep.contains(p)); }
                 let px = self.load(g);
+                self.state(g);
                 self.have.insert(g.path.clone(), px);
                 return true;
             }
@@ -91,11 +108,15 @@ impl Covers {
         for d in (0..=5i64).rev() {
             for i in if d == 0 { vec![mid] } else { vec![mid - d, mid + d] } {
                 let Some(g) = usize::try_from(i).ok().and_then(|i| games.get(i)) else { continue };
-                self.cover(c, self.have.get(&g.path), i as f32 - at);
+                let off = i as f32 - at;
+                self.cover(c, self.have.get(&g.path), off);
+                if off.abs() < 0.5 && self.states.get(&g.path) == Some(&State::Locked) { padlock(c, W as i32 / 2 + (off * 96.0) as i32 + 50, FLOOR - 26); }
             }
         }
         if let Some(g) = games.get(mid.max(0) as usize) { c.centre(262, true, &Canvas::fit(&g.name, true, 290), INK); }
-        c.centre(284, false, note, SOFT);
+        let state = games.get(mid.max(0) as usize).and_then(|g| self.states.get(&g.path));
+        let (note, color) = match state { Some(State::Locked) => ("Locked by FairPlay", 0xf6d04c), Some(State::Damaged) => ("Can't be read", 0xf6d04c), _ => (note, SOFT) };
+        c.centre(284, false, note, color);
     }
     fn cover(&self, c: &mut Canvas, px: Option<&Vec<u32>>, off: f32) {
         let turn = off.clamp(-1.0, 1.0);

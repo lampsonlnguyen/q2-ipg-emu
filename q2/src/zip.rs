@@ -47,6 +47,15 @@ impl Zip {
         Ok(out)
     }
 
+    /// The first bytes of an entry, without reading (or checking) the rest.
+    pub fn starts(&self, index: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        match self.copy(index, &mut |part| { out.extend_from_slice(&part[..part.len().min(16)]); if out.is_empty() { Ok(()) } else { Err(io::ErrorKind::Interrupted.into()) } }) {
+            Err(e) if out.is_empty() => Err(e),
+            _ => Ok(out),
+        }
+    }
+
     /// An entry a piece at a time: the size and checksum are known to be right
     /// only once it returns.
     fn copy(&self, index: usize, to: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {

@@ -46,7 +46,7 @@ impl Options {
     }
 }
 
-struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, games: PathBuf, data: PathBuf }
+struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, games: PathBuf, own: PathBuf, data: PathBuf }
 
 impl App {
     fn show(&mut self) { self.panel.show(&self.canvas); }
@@ -224,13 +224,17 @@ impl App {
         let last = self.data.join("last");
         let mut covers = covers::Covers::new(self.data.join("Covers"));
         while !q2::QUIT.load(Relaxed) {
-            let games = library::scan(&self.games);
+            let games = library::all(&self.games, &self.own);
             if games.is_empty() { return self.hold_message("No games yet", "Copy your decrypted iPod games (.ipg files or game folders) into .emuhub/ROMs/ipod on the card."); }
             let was = std::fs::read_to_string(&last).unwrap_or_default();
             let at = games.iter().position(|g| g.name == was.trim()).unwrap_or(0);
             let Some(i) = self.browse(&games, &mut covers, at) else { return };
             let _ = std::fs::write(&last, &games[i].name);
-            self.play(&games[i].name, &games[i].path);
+            match covers.state(&games[i]) {
+                library::State::Ready => self.play(&games[i].name, &games[i].path),
+                library::State::Locked => self.hold_message("Locked by FairPlay", "This copy, as iTunes sold it, only opens on an iPod authorized for the account that bought it. iPod Games plays unlocked games only."),
+                library::State::Damaged => self.hold_message("Can't read this game", "No whole game was found in it. Try copying it to the card again."),
+            }
         }
     }
 }
@@ -250,7 +254,7 @@ fn picture(e: &litewheel_core::sys::eapp::Eapp) -> (usize, usize, Vec<u32>) {
 fn bench(game: &Path, seconds: f64, shot: Option<&String>) -> Result<(), String> {
     let tmp = std::env::temp_dir().join("q2-ipg-emu-bench");
     let bundle = library::prepare(game, &tmp).map_err(|e| e.to_string())?;
-    let mut e = play::load(&bundle, &tmp.join("saves"))?;
+    let mut e = play::load(&bundle, &tmp.join(format!("saves-{}", std::process::id())))?;
     let mut controls = e.take_controls().ok_or("no controls")?;
     let start = Instant::now();
     let (mut cycles, mut pressed) = (0u64, false);
@@ -280,7 +284,7 @@ fn trace(game: &Path, frames: u64, wav: Option<&String>) -> Result<(), String> {
     std::env::set_var("LITEWHEEL_EAPP_FIXED_CLOCK", "1");
     let tmp = std::env::temp_dir().join("q2-ipg-emu-trace");
     let bundle = library::prepare(game, &tmp).map_err(|e| e.to_string())?;
-    let mut e = play::load(&bundle, &tmp.join("saves"))?;
+    let mut e = play::load(&bundle, &tmp.join(format!("saves-{}", std::process::id())))?;
     let sounds = e.audio_event_queue();
     let (mut mixer, mut sound) = (sound::Mixer::default(), Vec::<i16>::new());
     let (mut seen, mut steps) = (0, 0u64);
@@ -326,8 +330,10 @@ fn start(args: Vec<String>) -> i32 {
     q2::catch_term();
     let _ = std::fs::create_dir_all(&games);
     eprintln!("q2-ipg-emu {}", env!("CARGO_PKG_VERSION"));
+    // the games that come with the app are beside its program
+    let own = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("Games"))).unwrap_or_default();
     let (panel, input) = match (q2::Panel::open(), q2::Input::open()) { (Ok(p), Ok(i)) => (p, i), (p, i) => { eprintln!("display {:?}, input {:?}", p.err(), i.err()); return 1 } };
-    App { panel, input, canvas: Canvas::new(), games, data }.run();
+    App { panel, input, canvas: Canvas::new(), games, own, data }.run();
     0
 }
 

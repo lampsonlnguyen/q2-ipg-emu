@@ -39,4 +39,6 @@ card=dist/.ipg-emu; rm -rf dist; mkdir -p "$card"
 cp "$bin" "$card/q2-ipg-emu"; llvm-strip "$card/q2-ipg-emu" 2>/dev/null || "$(ls -d /usr/lib/llvm-*/bin | tail -1)/llvm-strip" "$card/q2-ipg-emu"
 cp card/q2app LICENSE "$card/"; cp q2/FONT-LICENSE "$card/"; cp vendor/faad2/COPYING "$card/FAAD2-LICENSE"
 python3 tools/icons.py "$card"
+sh homebrew/build.sh "$PWD/target/homebrew"   # the game that comes with the app
+mkdir -p "$card/Games"; cp -r "target/homebrew/Brick Rally" "$card/Games/"
 (cd dist && zip -qr q2-ipg-emu.zip .ipg-emu)
