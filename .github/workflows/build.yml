@@ -122,8 +122,9 @@ jobs:
           pre=""; case "$TAG" in *-*) pre=--prerelease;; esac
           title="iPod Games ${TAG#v}"
           if gh release view "$TAG" > /dev/null 2>&1; then # made on the website: fill it in
+            # Fails if the file is already there: a published file is never replaced.
+            gh release upload "$TAG" "$app" "$demo"
             gh release edit "$TAG" $pre --title "$title" --notes-file RELEASE_NOTES.md
-            gh release upload "$TAG" "$app" "$demo" --clobber
           else
             gh release create "$TAG" "$app" "$demo" --verify-tag $pre --title "$title" --notes-file RELEASE_NOTES.md
           fi
