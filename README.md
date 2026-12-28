@@ -93,7 +93,7 @@ sh tools/build-q2.sh                  # dist/q2-ipg-emu.zip; needs the Q2 sysroo
 1. Write what is new in `RELEASE_NOTES.md`.
 2. Change [`VERSION`](VERSION) and push both to `main`.
 
-When the build and tests pass, GitHub tags that version and publishes it with `q2-ipg-emu.zip` and `Demo.ipg`. A label (`0.5.0-beta.1`) makes it a pre-release. Pushes that leave `VERSION` alone publish nothing.
+When the build and tests pass, GitHub tags that version and publishes it with `q2-ipg-emu.zip` and `Demo.ipg`. A beta (`0.5.0-beta.1`) is a full release too, not a pre-release. Pushes that leave `VERSION` alone publish nothing.
 
 ## Licence
 

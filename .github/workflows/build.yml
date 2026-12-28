@@ -101,7 +101,7 @@ jobs:
           if-no-files-found: error
   # Releases publish themselves. Change VERSION on main (0.4.1) and, once the
   # build and tests pass, v0.4.1 is tagged and released with the files and
-  # RELEASE_NOTES.md. A label (0.5.0-beta.1) makes it a pre-release. A version
+  # RELEASE_NOTES.md. A beta (0.5.0-beta.1) is a full release too. A version
   # already released is left alone, so ordinary pushes release nothing. A tag
   # made by hand, or by publishing a release on GitHub, gets the files too.
   release:

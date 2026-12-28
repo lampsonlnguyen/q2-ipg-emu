@@ -13,7 +13,7 @@ fi
 app=$(find out -name q2-ipg-emu.zip); demo=$(find out -name Demo.ipg)
 unzip -l "$app" | grep '\.ipg-emu/q2-ipg-emu$' > /dev/null
 test -s "$demo"
-case "$tag" in *-*) kind=(--prerelease --latest=false) ;; *) kind=(--prerelease=false --latest) ;; esac
+kind=(--prerelease=false --latest) # a beta too is a full release
 title="iPod Games $version"
 
 # Only "not found" means it is new; any other trouble stops here.
