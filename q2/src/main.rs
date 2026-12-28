@@ -476,7 +476,7 @@ fn start(args: Vec<String>) -> i32 {
     let home = args.first().map(PathBuf::from).and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     let config = PathBuf::from(std::env::var_os("Q2_DATA_ROOT").unwrap_or_else(|| "/mnt/data".into()));
     let translated = lang::start(&config, &home.join("lang"));
-    eprintln!("q2-ipg-emu {}{}", env!("CARGO_PKG_VERSION"), if translated { ", translated" } else { "" });
+    eprintln!("q2-ipg-emu {}{}", env!("APP_VERSION"), if translated { ", translated" } else { "" });
     let dial = Dial::new(&String::from_utf8_lossy(&std::fs::read(config.join("config.ini")).unwrap_or_default()));
     let (panel, input) = match (q2::Panel::open(), q2::Input::open()) { (Ok(p), Ok(i)) => (p, i), (p, i) => { eprintln!("display {:?}, input {:?}", p.err(), i.err()); return 1 } };
     App { panel, input, canvas: Canvas::new(), dial, games, data }.run();

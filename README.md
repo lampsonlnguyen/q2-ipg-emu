@@ -88,6 +88,13 @@ cargo test --release --workspace      # on any computer
 sh tools/build-q2.sh                  # dist/q2-ipg-emu.zip; needs the Q2 sysroot, see build.yml
 ```
 
+## Release
+
+1. Write what is new in `RELEASE_NOTES.md`.
+2. Change [`VERSION`](VERSION) and push both to `main`.
+
+When the build and tests pass, GitHub tags that version and publishes it with `q2-ipg-emu.zip` and `Demo.ipg`. A label (`0.5.0-beta.1`) makes it a pre-release. Pushes that leave `VERSION` alone publish nothing.
+
 ## Licence
 
 GPL-3.0-or-later ([LICENSE](LICENSE)), as litewheel. AAC decoding is [FAAD2](https://github.com/knik0/faad2) (GPL-2.0-or-later): code from FAAD2 is copyright (c) Nero AG, www.nero.com. Pictures are read with [stb_image](https://github.com/nothings/stb) (public domain). The interface font is DejaVu Sans Bold ([licence](q2/FONT-LICENSE)); the letters in `lang/*.q2l` are drawn from Liberation Sans Bold and Noto Sans CJK Bold (SIL Open Font License 1.1), Loma Bold (TLWG, GPL with font exception) and DejaVu Sans Bold. Not affiliated with Apple or Shanling.

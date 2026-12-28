@@ -5,6 +5,9 @@ use std::process::Command;
 fn main() {
     let var = |n: &str| std::env::var(n).unwrap_or_default();
     let (out, root) = (PathBuf::from(var("OUT_DIR")), PathBuf::from(var("CARGO_MANIFEST_DIR")).join(".."));
+    let version = std::fs::read_to_string(root.join("VERSION")).expect("VERSION");
+    println!("cargo:rustc-env=APP_VERSION={}", version.trim());
+    println!("cargo:rerun-if-changed={}", root.join("VERSION").display());
     let q2 = var("CARGO_CFG_TARGET_ARCH") == "mips";
     let faad = root.join("vendor/faad2");
     let mut files: Vec<PathBuf> = std::fs::read_dir(faad.join("libfaad")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "c")).collect();

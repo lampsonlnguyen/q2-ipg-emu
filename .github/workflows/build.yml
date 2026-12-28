@@ -99,8 +99,13 @@ jobs:
             dist/q2-ipg-emu.zip
             /tmp/demo/Demo.ipg
           if-no-files-found: error
+  # Releases publish themselves. Change VERSION on main (0.4.1) and, once the
+  # build and tests pass, v0.4.1 is tagged and released with the files and
+  # RELEASE_NOTES.md. A label (0.5.0-beta.1) makes it a pre-release. A version
+  # already released is left alone, so ordinary pushes release nothing. A tag
+  # made by hand, or by publishing a release on GitHub, gets the files too.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -111,21 +116,8 @@ jobs:
         with:
           name: q2-ipg-emu-card-app
           path: out
-      - name: Publish
+      - name: Publish the version if it is new
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          grep -qx "version = \"${TAG#v}\"" q2/Cargo.toml
-          app=$(find out -name q2-ipg-emu.zip); demo=$(find out -name Demo.ipg)
-          unzip -l "$app" | grep -q '\.ipg-emu/q2-ipg-emu$'
-          pre=""; case "$TAG" in *-*) pre=--prerelease;; esac
-          title="iPod Games ${TAG#v}"
-          if gh release view "$TAG" > /dev/null 2>&1; then # made on the website: fill it in
-            # Fails if the file is already there: a published file is never replaced.
-            gh release upload "$TAG" "$app" "$demo"
-            gh release edit "$TAG" $pre --title "$title" --notes-file RELEASE_NOTES.md
-          else
-            gh release create "$TAG" "$app" "$demo" --verify-tag $pre --title "$title" --notes-file RELEASE_NOTES.md
-          fi
+          GH_REPO: ${{ github.repository }}
+        run: bash tools/release.sh
