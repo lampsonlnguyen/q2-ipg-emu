@@ -38,8 +38,7 @@ static void crashed(int sig, siginfo_t *info, void *context) {
     int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     for (long n; fd >= 0 && (n = read(fd, part, sizeof part)) > 0; ) if (write(2, part, (size_t)n) < 0) break;
     fsync(2);
-    /* SA_RESETHAND: the same thing happens again on return, and ends it */
-    if (sig == SIGABRT) raise(sig);
+    raise(sig); /* SA_RESETHAND: on return this one ends the program */
 }
 void q2_catch_crashes(void) {
     stack_t stack = { .ss_sp = handler_stack, .ss_size = sizeof handler_stack };

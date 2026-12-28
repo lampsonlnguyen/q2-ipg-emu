@@ -72,6 +72,7 @@ impl Session {
                 if let Err(err) = e.run_cycles(200_000) { eprintln!("game stopped: {err:#010x?}"); break; }
             }
             if let Err(err) = e.flush_saves() { eprintln!("saves could not be written: {err}"); }
+            if let Some(r) = e.recompiler_stats() { eprintln!("recompiled {} blocks, {} KB, started over {} times", r.blocks, r.bytes / 1024, r.flushes); }
             dead.store(true, Relaxed);
             unsafe { q2_code_at(0, 0); } // it goes with `e`
         }).map_err(|e| e.to_string())?);

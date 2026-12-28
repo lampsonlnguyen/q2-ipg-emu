@@ -27,7 +27,7 @@ mod machine {
     }
     pub fn make() -> Option<(Arena, Cpu32)> {
         [a2m::CODE_BYTES, a2m::CODE_BYTES_SMALL].iter().find_map(|&code| reserve(code)).map(|a| (a, Cpu32)).or_else(|| {
-            eprintln!("no room for the recompiler: {}\n{}", std::io::Error::last_os_error(), std::fs::read_to_string("/proc/self/maps").unwrap_or_default());
+            eprintln!("no room for the recompiler: {}", std::io::Error::last_os_error());
             None
         })
     }
