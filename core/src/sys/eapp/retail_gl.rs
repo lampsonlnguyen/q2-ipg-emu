@@ -56,7 +56,8 @@ struct Vertex {
 struct Texture {
     w: usize,
     h: usize,
-    rgba: Vec<u8>,
+    /// 0xAARRGGBB, as the screen takes it.
+    px: Vec<u32>,
     /// A `GL_ALPHA` upload supplies coverage only: GL's texture environment
     /// leaves `Cv = Cp` for a one-component alpha texture.
     alpha_only: bool,
@@ -64,12 +65,26 @@ struct Texture {
 
 /// `FLIWHEEL_RETAIL_GL_DUMP=DIR`: write each uploaded texture to
 /// `DIR/tex<name>_<w>x<h>.rgba` (raw RGBA) for inspection.
-fn dump_texture(name: u32, w: usize, h: usize, rgba: &[u8]) {
+fn dump_texture(name: u32, w: usize, h: usize, px: &[u32]) {
     if let Some(dir) = std::env::var_os("LITEWHEEL_RETAIL_GL_DUMP").or_else(|| std::env::var_os("FLIWHEEL_RETAIL_GL_DUMP")) {
         let path = std::path::Path::new(&dir).join(format!("tex{}_{}x{}.rgba", name, w, h));
-        let _ = std::fs::write(path, rgba);
+        let _ = std::fs::write(path, px.iter().flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]).collect::<Vec<u8>>());
     }
 }
+
+#[inline(always)]
+fn argb([r, g, b, a]: [u8; 4]) -> u32 {
+    (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+#[inline(always)]
+fn pack([r, g, b]: [u32; 3]) -> u32 {
+    r << 16 | g << 8 | b
+}
+#[inline(always)]
+fn unpack(p: u32) -> [u32; 3] {
+    [p >> 16 & 255, p >> 8 & 255, p & 255]
+}
+const OPAQUE: u32 = 0xff00_0000;
 
 #[derive(Debug, Clone, Copy)]
 struct VertexArray {
@@ -94,8 +109,8 @@ enum MatrixOp {
 }
 
 pub(super) struct RetailGl {
-    /// RGB, top row first.
-    pub framebuffer: Vec<u8>,
+    /// 0xFFRRGGBB, top row first.
+    pub framebuffer: Vec<u32>,
     textures: HashMap<u32, Texture>,
     bound_texture: u32,
     bound_texture_u0: u32,
@@ -131,7 +146,7 @@ pub(super) struct RetailGl {
 impl RetailGl {
     pub fn new() -> RetailGl {
         RetailGl {
-            framebuffer: vec![0; FB_WIDTH * FB_HEIGHT * 3],
+            framebuffer: vec![OPAQUE; FB_WIDTH * FB_HEIGHT],
             textures: HashMap::new(),
             bound_texture: 0,
             bound_texture_u0: 0,
@@ -248,14 +263,8 @@ impl RetailGl {
             12 => {
                 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
                 if regs[0] & GL_COLOR_BUFFER_BIT != 0 {
-                    let px = [
-                        (self.clear_color[0].clamp(0.0, 1.0) * 255.0) as u8,
-                        (self.clear_color[1].clamp(0.0, 1.0) * 255.0) as u8,
-                        (self.clear_color[2].clamp(0.0, 1.0) * 255.0) as u8,
-                    ];
-                    for chunk in self.framebuffer.chunks_exact_mut(3) {
-                        chunk.copy_from_slice(&px);
-                    }
+                    let [r, g, b, _] = self.clear_color.map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8);
+                    self.framebuffer.fill(argb([r, g, b, 255]));
                 }
                 0
             }
@@ -649,10 +658,10 @@ impl RetailGl {
         if super::fliwheel_var_os("RETAIL_GL_TRACE").is_some() {
             eprintln!("GLTRACE paletted tex={} {}x{} ifmt={:#06x}", self.bound_texture, w, h, ifmt);
         }
-        let palette: Vec<[u8; 4]> = (0..entries)
+        let palette: Vec<u32> = (0..entries)
             .map(|i| {
                 let a = data + (i * entry) as u32;
-                match (entry, ifmt) {
+                argb(match (entry, ifmt) {
                     (3, _) => [mem.read8(a), mem.read8(a + 1), mem.read8(a + 2), 0xff],
                     (2, 0x8b97) | (2, 0x8b92) => {
                         let v = mem.read16(a);
@@ -686,7 +695,7 @@ impl RetailGl {
                         mem.read8(a + 2),
                         mem.read8(a + 3),
                     ],
-                }
+                })
             })
             .collect();
         let base = data + (entries * entry) as u32;
@@ -702,18 +711,15 @@ impl RetailGl {
             }
             _ => mem.fetch(base, w * h).into_owned(),
         };
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for &index in &indices {
-            rgba.extend_from_slice(&palette[index as usize]);
-        }
+        let px: Vec<u32> = indices.iter().map(|&index| palette[index as usize]).collect();
         self.paletted_indices.insert(self.bound_texture, (w, h, indices));
-        dump_texture(self.bound_texture, w, h, &rgba);
+        dump_texture(self.bound_texture, w, h, &px);
         self.textures.insert(
             self.bound_texture,
             Texture {
                 w,
                 h,
-                rgba,
+                px,
                 alpha_only: false,
             },
         );
@@ -747,10 +753,10 @@ impl RetailGl {
         let (dw, dh) = dst;
         if let Some(t) = self.textures.get_mut(&name) {
             for row in 0..h.min(dh.saturating_sub(y)) {
-                for col in 0..w.min(dw.saturating_sub(x)) {
-                    let si = (row * w + col) * 4;
-                    let di = ((y + row) * dw + (x + col)) * 4;
-                    t.rgba[di..di + 4].copy_from_slice(&patch.rgba[si..si + 4]);
+                let n = w.min(dw.saturating_sub(x));
+                let di = (y + row) * dw + x;
+                if n > 0 {
+                    t.px[di..di + n].copy_from_slice(&patch.px[row * w..row * w + n]);
                 }
             }
         }
@@ -762,22 +768,16 @@ impl RetailGl {
         if w == 0 || h == 0 || w > 2048 || h > 2048 {
             return;
         }
-        let mut rgba = Vec::with_capacity(w * h * 4);
+        let mut px = Vec::with_capacity(w * h);
         for row in 0..h {
             let sy = FB_HEIGHT as i64 - 1 - (y + row as i64);
             for col in 0..w {
                 let sx = x + col as i64;
                 if sx < 0 || sy < 0 || sx >= FB_WIDTH as i64 || sy >= FB_HEIGHT as i64 {
-                    rgba.extend_from_slice(&[0, 0, 0, 0xff]);
+                    px.push(OPAQUE);
                     continue;
                 }
-                let o = ((sy as usize) * FB_WIDTH + sx as usize) * 3;
-                rgba.extend_from_slice(&[
-                    self.framebuffer[o],
-                    self.framebuffer[o + 1],
-                    self.framebuffer[o + 2],
-                    0xff,
-                ]);
+                px.push(self.framebuffer[(sy as usize) * FB_WIDTH + sx as usize]);
             }
         }
         self.textures.insert(
@@ -785,7 +785,7 @@ impl RetailGl {
             Texture {
                 w,
                 h,
-                rgba,
+                px,
                 alpha_only: false,
             },
         );
@@ -821,23 +821,21 @@ impl RetailGl {
         // A null pointer allocates the texture for later glTexSubImage2D
         // calls (musika builds its font and panels this way).
         if data == 0 {
-            let rgba = vec![0; w * h * 4];
+            let px = vec![0; w * h];
             self.textures.insert(
                 self.bound_texture,
                 Texture {
                     w,
                     h,
-                    rgba,
+                    px,
                     alpha_only: format == GL_ALPHA,
                 },
             );
             return;
         }
-        let mut rgba: Vec<u8> = Vec::with_capacity(w * h * 4);
+        let mut px: Vec<u32> = Vec::with_capacity(w * h);
         let mut each = |bytes: usize, f: &dyn Fn(&[u8]) -> [u8; 4]| {
-            for p in mem.fetch(data, w * h * bytes).chunks_exact(bytes) {
-                rgba.extend_from_slice(&f(p));
-            }
+            px.extend(mem.fetch(data, w * h * bytes).chunks_exact(bytes).map(|p| argb(f(p))));
         };
         let two = |p: &[u8]| u16::from_le_bytes([p[0], p[1]]) as usize;
         // five and six bits to eight, rounded
@@ -864,13 +862,13 @@ impl RetailGl {
             }
         }
         let alpha_only = format == GL_ALPHA;
-        dump_texture(self.bound_texture, w, h, &rgba);
+        dump_texture(self.bound_texture, w, h, &px);
         self.textures.insert(
             self.bound_texture,
             Texture {
                 w,
                 h,
-                rgba,
+                px,
                 alpha_only,
             },
         );
@@ -1181,20 +1179,24 @@ impl RetailGl {
             }
             eprintln!("  one_to_one={one_to_one}");
         }
-        for t in tris {
-            self.fill_triangle(&v[t[0]], &v[t[1]], &v[t[2]], textured, one_to_one);
+        let mut left = &tris[..];
+        while let [t, rest @ ..] = left {
+            left = rest;
+            let t = t.map(|i| &v[i]);
+            if let [next, more @ ..] = rest {
+                if let Some(rect) = rectangle(t, next.map(|i| &v[i])) {
+                    self.fill(t, Some(rect), textured, one_to_one);
+                    left = more;
+                    continue;
+                }
+            }
+            self.fill(t, None, textured, one_to_one);
         }
         self.draws_this_frame += 1;
     }
 
-    fn fill_triangle(
-        &mut self,
-        a: &Vertex,
-        b: &Vertex,
-        c: &Vertex,
-        textured: bool,
-        one_to_one: bool,
-    ) {
+    /// Fill a triangle, or the whole `rect` it is half of (see `rectangle`).
+    fn fill(&mut self, [a, b, c]: [&Vertex; 3], rect: Option<Rect>, textured: bool, one_to_one: bool) {
         let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
         if area.abs() < 1e-6 {
             return;
@@ -1356,7 +1358,17 @@ impl RetailGl {
             let (xa, xb) = if k1 != 0.0 { (-c0 / k1 - 0.5, -c1 / k1) } else { (0.0, 0.0) };
             Edge { k1, c0, c1, xa, xb }
         });
-        for py in min_y..=(max_y as usize) {
+        // A rectangle's rows and columns: every pixel centre in it.
+        let (min_y, max_y, columns) = match &rect {
+            None => (min_y, max_y as i32, None),
+            Some(r) => (
+                ceil_i32(r.y0 - 0.5).max(0) as usize,
+                floor_i32(r.y1 - 0.5).min(FB_HEIGHT as i32 - 1),
+                Some((ceil_i32(r.x0 - 0.5).max(0), floor_i32(r.x1 - 0.5).min(FB_WIDTH as i32 - 1))),
+            ),
+        };
+        for py in min_y as i32..=max_y {
+            let py = py as usize;
             let fy = py as f32 + 0.5;
             // The columns the three edges allow on this row, a pixel wider on
             // each side than solving them gives: the exact tests below still
@@ -1366,7 +1378,10 @@ impl RetailGl {
             // below can skip the exact tests: empty when an edge is too flat
             // to trust a two-pixel margin.
             let (mut in_lo, mut in_hi) = (min_x as i32, max_x as i32);
-            for e in &edges {
+            if let Some((from, to)) = columns {
+                (lo, hi, in_lo, in_hi) = (from, to, from, to);
+            }
+            for e in if columns.is_some() { &[][..] } else { &edges[..] } {
                 if e.k1 == 0.0 {
                     // A horizontal edge holds for the whole row or none of it.
                     if e.c0 + e.c1 * fy < area.abs() * 1e-3 {
@@ -1399,16 +1414,16 @@ impl RetailGl {
                 let plain = shade.white && shade.alpha == 65536 && shade.modulate.is_none() && !t.alpha_only && !additive;
                 let row = if flip { FB_HEIGHT - 1 - py } else { py };
                 let (u0, u1) = (u_rect.0 as i64, u_rect.1 as i64);
-                let src_row = &t.rgba[ty * t.w * 4..(ty + 1) * t.w * 4];
-                let dst_row = &mut self.framebuffer[row * FB_WIDTH * 3..(row + 1) * FB_WIDTH * 3];
+                let src_row = &t.px[ty * t.w..(ty + 1) * t.w];
+                let dst_row = &mut self.framebuffer[row * FB_WIDTH..(row + 1) * FB_WIDTH];
                 // A pixel near the row's ends, or whose texel lies off the
                 // tile: the exact edge tests, then the clamped texel.
-                let careful = |dst_row: &mut [u8], px: usize| {
-                    if px >= FB_WIDTH || !inside(px as f32 + 0.5, fy) {
+                let careful = |dst_row: &mut [u32], px: usize| {
+                    if px >= FB_WIDTH || columns.is_none() && !inside(px as f32 + 0.5, fy) {
                         return;
                     }
                     let tx = (su * px as i64 + ku).clamp(u0, u1) as usize;
-                    blit_texel(&mut dst_row[px * 3..px * 3 + 3], &src_row[tx * 4..tx * 4 + 4], plain, additive, &shade);
+                    shade.texel(&mut dst_row[px], src_row[tx], shade.vtx, shade.alpha, plain, additive);
                 };
                 // The columns two pixels inside every edge whose texels are on
                 // the tile: a straight copy along the row and texture row.
@@ -1425,19 +1440,14 @@ impl RetailGl {
                 for px in lo..f_lo {
                     careful(dst_row, px);
                 }
-                let dst = dst_row[f_lo * 3..(f_hi + 1) * 3].chunks_exact_mut(3);
+                let dst = &mut dst_row[f_lo..=f_hi];
+                let n = dst.len();
                 if su == 1 {
                     let s0 = (f_lo as i64 + ku) as usize;
-                    let src = src_row[s0 * 4..(s0 + f_hi - f_lo + 1) * 4].chunks_exact(4);
-                    for (d, s) in dst.zip(src) {
-                        blit_texel(d, s, plain, additive, &shade);
-                    }
+                    shade.blit(dst.iter_mut().zip(&src_row[s0..s0 + n]), plain, additive);
                 } else {
                     let s0 = (ku - f_hi as i64) as usize;
-                    let src = src_row[s0 * 4..(s0 + f_hi - f_lo + 1) * 4].chunks_exact(4).rev();
-                    for (d, s) in dst.zip(src) {
-                        blit_texel(d, s, plain, additive, &shade);
-                    }
+                    shade.blit(dst.iter_mut().zip(src_row[s0..s0 + n].iter().rev()), plain, additive);
                 }
                 for px in f_hi + 1..=hi {
                     careful(dst_row, px);
@@ -1445,7 +1455,7 @@ impl RetailGl {
                 continue;
             }
             let row = if flip { FB_HEIGHT - 1 - py } else { py };
-            let dst = &mut self.framebuffer[row * FB_WIDTH * 3..(row + 1) * FB_WIDTH * 3];
+            let dst = &mut self.framebuffer[row * FB_WIDTH..(row + 1) * FB_WIDTH];
             let mut span = Span::new(&pu, &pv, colour.as_ref(), lo as f32 + 0.5, fy, hi - lo);
             let hi = hi.min(FB_WIDTH - 1);
             // the columns well inside every edge need no test
@@ -1454,23 +1464,66 @@ impl RetailGl {
             let paint = Paint { tex, u_rect, v_rect, nearest: one_to_one, additive, shade: &shade };
             for px in lo..f_lo {
                 if inside(px as f32 + 0.5, fy) {
-                    paint.run(&mut dst[px * 3..px * 3 + 3], &mut span);
+                    paint.run(&mut dst[px..=px], &mut span);
                 } else {
                     span.step();
                 }
             }
             if f_hi > f_lo {
-                paint.run(&mut dst[f_lo * 3..f_hi * 3], &mut span);
+                paint.run(&mut dst[f_lo..f_hi], &mut span);
             }
             for px in f_hi..=hi {
                 if inside(px as f32 + 0.5, fy) {
-                    paint.run(&mut dst[px * 3..px * 3 + 3], &mut span);
+                    paint.run(&mut dst[px..=px], &mut span);
                 } else {
                     span.step();
                 }
             }
         }
     }
+}
+
+/// The part of the screen two triangles fill together.
+struct Rect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+/// Two triangles that are the halves of an upright rectangle of one colour,
+/// its texture straight along its sides: how every sprite, glyph and
+/// background is drawn. Filled as one it needs no edge tests, and the pixels
+/// on the diagonal are drawn once, as the iPod's GPU does, where a triangle
+/// at a time blends them twice.
+fn rectangle(s: [&Vertex; 3], t: [&Vertex; 3]) -> Option<Rect> {
+    let all = [s[0], s[1], s[2], t[0], t[1], t[2]];
+    let a = all[0];
+    let low = |f: fn(&Vertex) -> f32| all.iter().fold(f32::MAX, |m, p| m.min(f(p)));
+    let high = |f: fn(&Vertex) -> f32| all.iter().fold(f32::MIN, |m, p| m.max(f(p)));
+    let r = Rect { x0: low(|p| p.x), y0: low(|p| p.y), x1: high(|p| p.x), y1: high(|p| p.y) };
+    if !(r.x0 < r.x1 && r.y0 < r.y1) {
+        return None;
+    }
+    // which corner each one is at: bit 0 right, bit 1 bottom
+    let mut corners = [0usize; 6];
+    let mut at: [Option<&Vertex>; 4] = [None; 4];
+    for (p, c) in all.iter().zip(&mut corners) {
+        if p.x != r.x0 && p.x != r.x1 || p.y != r.y0 && p.y != r.y1 || p.rgb != a.rgb || p.a != a.a {
+            return None;
+        }
+        *c = (p.x == r.x1) as usize | ((p.y == r.y1) as usize) << 1;
+        if at[*c].get_or_insert(p).u != p.u || at[*c].unwrap().w != p.w {
+            return None;
+        }
+    }
+    // each has three corners, and they lack opposite ones
+    let lacks = |c: &[usize]| 15 ^ (1 << c[0] | 1 << c[1] | 1 << c[2]);
+    if !matches!((lacks(&corners[..3]), lacks(&corners[3..])), (1, 8) | (8, 1) | (2, 4) | (4, 2)) {
+        return None;
+    }
+    let [Some(tl), Some(tr), Some(bl), Some(br)] = at else { return None };
+    (tl.u == bl.u && tr.u == br.u && tl.w == tr.w && bl.w == br.w).then_some(r)
 }
 
 /// Where a sample lies half-way between two texels: across, the later one
@@ -1551,7 +1604,7 @@ struct Paint<'a> {
 
 impl Paint<'_> {
     /// Colour every pixel of `dst`, stepping `span` past them.
-    fn run(&self, dst: &mut [u8], span: &mut Span) {
+    fn run(&self, dst: &mut [u32], span: &mut Span) {
         let Some(t) = self.tex else {
             if span.colour.as_ref().map_or(true, |(_, d)| *d == [0; 4]) {
                 // One colour from end to end (a shading that runs down the
@@ -1559,28 +1612,25 @@ impl Paint<'_> {
                 let (vtx, vertex_alpha) = self.vertex(span);
                 if let Some((rgb, alpha)) = self.shade.modulated(vtx, vertex_alpha * 255 >> 16) {
                     if alpha == 255 && !self.additive {
-                        let px = rgb.map(|c| c as u8);
-                        for d in dst.chunks_exact_mut(3) {
-                            d.copy_from_slice(&px);
-                        }
+                        dst.fill(OPAQUE | pack(rgb));
                     } else {
-                        for d in dst.chunks_exact_mut(3) {
-                            put(d, rgb, alpha, self.additive);
+                        for d in dst {
+                            put(d, pack(rgb), alpha, self.additive);
                         }
                     }
                 }
                 return;
             }
-            for d in dst.chunks_exact_mut(3) {
+            for d in dst {
                 let (vtx, alpha) = self.vertex(span);
                 span.step();
                 if let Some((rgb, alpha)) = self.shade.modulated(vtx, alpha * 255 >> 16) {
-                    put(d, rgb, alpha, self.additive);
+                    put(d, pack(rgb), alpha, self.additive);
                 }
             }
             return;
         };
-        let (texels, _) = t.rgba.as_chunks::<4>();
+        let texels = &t.px[..];
         let (v0, v1) = ((self.v_rect.0 as i32) << 16, (self.v_rect.1 as i32) << 16);
         if span.dv == 0 {
             // the texture lies along the row: its two rows are the same throughout
@@ -1595,15 +1645,15 @@ impl Paint<'_> {
             }
             return;
         }
-        for d in dst.chunks_exact_mut(3) {
+        for d in dst {
             let v = span.v.clamp(v0, v1);
             let (y, part) = ((v >> 16) as usize, (v & 0xffff) as u32);
             let below = (y + 1).min(self.v_rect.1);
             if self.nearest {
                 let y = if part > (TIE_V * 65536.0) as u32 { below } else { y };
-                self.nearest_row(d, span, &texels[y * t.w..(y + 1) * t.w]);
+                self.nearest_row(std::slice::from_mut(d), span, &texels[y * t.w..(y + 1) * t.w]);
             } else {
-                self.smooth_row(d, span, &texels[y * t.w..(y + 1) * t.w], &texels[below * t.w..(below + 1) * t.w], part >> 8);
+                self.smooth_row(std::slice::from_mut(d), span, &texels[y * t.w..(y + 1) * t.w], &texels[below * t.w..(below + 1) * t.w], part >> 8);
             }
         }
     }
@@ -1618,53 +1668,56 @@ impl Paint<'_> {
     }
 
     #[inline(always)]
-    fn nearest_row(&self, dst: &mut [u8], span: &mut Span, row: &[[u8; 4]]) {
+    fn nearest_row(&self, dst: &mut [u32], span: &mut Span, row: &[u32]) {
         let (u0, u1) = ((self.u_rect.0 as i32) << 16, (self.u_rect.1 as i32) << 16);
         const UP: i32 = 65536 - (TIE_U * 65536.0) as i32;
-        for d in dst.chunks_exact_mut(3) {
-            let s = &row[((span.u.clamp(u0, u1) + UP) >> 16) as usize];
+        for d in dst {
+            let s = row[((span.u.clamp(u0, u1) + UP) >> 16) as usize];
             let (vtx, alpha) = self.vertex(span);
             span.step();
-            self.texel(d, [s[0] as u32, s[1] as u32, s[2] as u32], s[3] as u32, vtx, alpha);
+            self.texel(d, s, vtx, alpha);
         }
     }
 
     /// Bilinear at texel centres, with colour weighted by alpha so colour-keyed
     /// magenta drops out. `fv` is how far down between the rows, of 256.
     #[inline(always)]
-    fn smooth_row(&self, dst: &mut [u8], span: &mut Span, row: &[[u8; 4]], below: &[[u8; 4]], fv: u32) {
+    fn smooth_row(&self, dst: &mut [u32], span: &mut Span, row: &[u32], below: &[u32], fv: u32) {
         let (u0, u1) = ((self.u_rect.0 as i32) << 16, (self.u_rect.1 as i32) << 16);
-        for d in dst.chunks_exact_mut(3) {
+        for d in dst {
             let u = span.u.clamp(u0, u1);
             let (vtx, vertex_alpha) = self.vertex(span);
             span.step();
             let (x, fu) = ((u >> 16) as usize, (u >> 8 & 255) as u32);
             let x1 = (x + 1).min(self.u_rect.1);
-            let (p, q, r, s) = (&row[x], &row[x1], &below[x], &below[x1]);
+            let (p, q, r, s) = (row[x], row[x1], below[x], below[x1]);
+            if p == q && p == r && p == s {
+                self.texel(d, p, vtx, vertex_alpha); // nothing to mix
+                continue;
+            }
             let w = [(256 - fu) * (256 - fv), fu * (256 - fv), (256 - fu) * fv, fu * fv];
-            let all = p[3] & q[3] & r[3] & s[3];
-            let any = p[3] | q[3] | r[3] | s[3];
-            if all == 255 {
-                let c = [0, 1, 2].map(|i| (w[0] * p[i] as u32 + w[1] * q[i] as u32 + w[2] * r[i] as u32 + w[3] * s[i] as u32 + 32768) >> 16);
-                self.texel(d, c, 255, vtx, vertex_alpha);
-            } else if any == 0 {
-                self.texel(d, [0; 3], 0, vtx, vertex_alpha);
+            if p & q & r & s >= OPAQUE {
+                // green alone, red and blue in turn: eight bits over, sixteen under
+                let mix = |by: u32| (w[0] * (p >> by & 255) + w[1] * (q >> by & 255) + w[2] * (r >> by & 255) + w[3] * (s >> by & 255) + 32768) >> 16;
+                self.texel(d, OPAQUE | mix(16) << 16 | mix(8) << 8 | mix(0), vtx, vertex_alpha);
+            } else if (p | q | r | s) >> 24 == 0 {
+                self.texel(d, 0, vtx, vertex_alpha);
             } else {
-                let a = [w[0] * p[3] as u32 >> 8, w[1] * q[3] as u32 >> 8, w[2] * r[3] as u32 >> 8, w[3] * s[3] as u32 >> 8];
+                let a = [w[0] * (p >> 24) >> 8, w[1] * (q >> 24) >> 8, w[2] * (r >> 24) >> 8, w[3] * (s >> 24) >> 8];
                 let sum = a[0] + a[1] + a[2] + a[3];
                 if sum == 0 {
                     continue;
                 }
-                let c = [0, 1, 2].map(|i| (a[0] * p[i] as u32 + a[1] * q[i] as u32 + a[2] * r[i] as u32 + a[3] * s[i] as u32 + sum / 2) / sum);
-                self.texel(d, c, (sum + 128) >> 8, vtx, vertex_alpha);
+                let mix = |by: u32| (a[0] * (p >> by & 255) + a[1] * (q >> by & 255) + a[2] * (r >> by & 255) + a[3] * (s >> by & 255) + sum / 2) / sum;
+                self.texel(d, ((sum + 128) >> 8) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0), vtx, vertex_alpha);
             }
         }
     }
 
     #[inline(always)]
-    fn texel(&self, d: &mut [u8], c: [u32; 3], a_t: u32, vtx: [u32; 3], vertex_alpha: u32) {
+    fn texel(&self, d: &mut u32, s: u32, vtx: [u32; 3], vertex_alpha: u32) {
         let plain = self.shade.white && vertex_alpha == 65536 && self.shade.modulate.is_none();
-        self.shade.texel(d, c, a_t, vtx, vertex_alpha, plain && !self.shade.alpha_only, self.additive);
+        self.shade.texel(d, s, vtx, vertex_alpha, plain && !self.shade.alpha_only, self.additive);
     }
 }
 
@@ -1734,13 +1787,12 @@ impl Shade {
     /// One texel onto one framebuffer pixel. `plain` (white, opaque,
     /// unmodulated) leaves the texel's own colour.
     #[inline(always)]
-    fn texel(&self, d: &mut [u8], c: [u32; 3], a_t: u32, vtx: [u32; 3], vertex_alpha: u32, plain: bool, additive: bool) {
-        if plain && a_t == 255 && !additive {
-            d[0] = c[0] as u8;
-            d[1] = c[1] as u8;
-            d[2] = c[2] as u8;
+    fn texel(&self, d: &mut u32, s: u32, vtx: [u32; 3], vertex_alpha: u32, plain: bool, additive: bool) {
+        if plain && s >= OPAQUE && !additive {
+            *d = s;
             return;
         }
+        let a_t = s >> 24;
         if a_t < 8 && !self.ignore_colour_key {
             return;
         }
@@ -1748,31 +1800,55 @@ impl Shade {
         if alpha == 0 {
             return;
         }
+        if plain && !additive {
+            blend(d, s, alpha);
+            return;
+        }
         // The texture modulates the fragment colour: Cv = Cp * Cs.
+        let c = unpack(s);
         let rgb = if self.alpha_only { vtx } else if plain { c } else { [0, 1, 2].map(|i| div255(c[i] * vtx[i])) };
         if let Some((rgb, alpha)) = self.modulated(rgb, alpha) {
-            put(d, rgb, alpha, additive);
+            put(d, pack(rgb), alpha, additive);
+        }
+    }
+
+    /// A run of texels, each onto its pixel.
+    #[inline(always)]
+    fn blit<'a>(&self, run: impl Iterator<Item = (&'a mut u32, &'a u32)>, plain: bool, additive: bool) {
+        if plain && !additive {
+            // most of every frame
+            for (d, &s) in run {
+                if s >= OPAQUE { *d = s; } else if s != 0 { self.texel(d, s, self.vtx, self.alpha, true, false); }
+            }
+        } else {
+            for (d, &s) in run {
+                self.texel(d, s, self.vtx, self.alpha, plain, additive);
+            }
         }
     }
 }
 
-/// One blitted texel onto one framebuffer pixel.
+/// `s` over `d` by `alpha`, 0 to 255: each channel (s * alpha + d * (255 -
+/// alpha)) / 255 to the nearest, two at a time.
 #[inline(always)]
-fn blit_texel(d: &mut [u8], s: &[u8], plain: bool, additive: bool, shade: &Shade) {
-    shade.texel(d, [s[0] as u32, s[1] as u32, s[2] as u32], s[3] as u32, shade.vtx, shade.alpha, plain, additive);
+fn blend(d: &mut u32, s: u32, alpha: u32) {
+    let two = |s: u32, d: u32| {
+        let t = (s & 0xff_00ff) * alpha + (d & 0xff_00ff) * (255 - alpha) + 0x80_0080;
+        (t + (t >> 8 & 0xff_00ff)) >> 8 & 0xff_00ff
+    };
+    *d = OPAQUE | two(s, *d) | two(s >> 8, *d >> 8) << 8;
 }
 
 /// Writes one fragment: additive, blended by `alpha`, or opaque.
 #[inline(always)]
-fn put(d: &mut [u8], rgb: [u32; 3], alpha: u32, additive: bool) {
-    for (d, v) in d[..3].iter_mut().zip(rgb) {
-        *d = if additive {
-            (*d as u32 + div255(v * alpha)).min(255) as u8
-        } else if alpha < 255 {
-            div255(v * alpha + *d as u32 * (255 - alpha)) as u8
-        } else {
-            v as u8
-        };
+fn put(d: &mut u32, s: u32, alpha: u32, additive: bool) {
+    if additive {
+        let (over, under) = (unpack(s), unpack(*d));
+        *d = OPAQUE | pack([0, 1, 2].map(|i| (under[i] + div255(over[i] * alpha)).min(255)));
+    } else if alpha < 255 {
+        blend(d, s, alpha);
+    } else {
+        *d = OPAQUE | s & 0xff_ffff;
     }
 }
 

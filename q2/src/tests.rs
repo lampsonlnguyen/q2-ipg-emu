@@ -29,7 +29,7 @@ fn ipg(dir: &std::path::Path, files: &[(&str, &[u8])]) -> std::path::PathBuf {
 fn encrypted_copy_is_refused_and_not_unpacked() {
     let d = temp("locked");
     let p = ipg(&d, &[("Executables/a.bin", b"\x91\x02garbage")]);
-    assert_eq!(library::prepare(&p, &d.join("cache")).unwrap_err().to_string(), library::ENCRYPTED);
+    assert_eq!(library::prepare(&p, &d.join("cache"), &mut |_, _| true).unwrap_err().to_string(), library::ENCRYPTED);
     assert!(!d.join("cache").exists());
 }
 #[test]
@@ -55,16 +55,16 @@ fn plain_copy_is_unpacked_once() {
     let d = temp("plain");
     let p = ipg(&d, &[("Executables/a.bin", b"eapp1234"), ("Data/x.txt", b"hi")]);
     let cache = temp("plain-cache");
-    let b = library::prepare(&p, &cache).unwrap();
+    let b = library::prepare(&p, &cache, &mut |_, _| true).unwrap();
     assert_eq!(std::fs::read(b.join("Data/x.txt")).unwrap(), b"hi");
-    assert_eq!(library::prepare(&p, &cache).unwrap(), b);
+    assert_eq!(library::prepare(&p, &cache, &mut |_, _| true).unwrap(), b);
     assert_eq!(library::scan(&d)[0].name, "Game");
 }
 #[test]
 fn a_name_that_climbs_out_is_refused() {
     let d = temp("climb");
     let p = ipg(&d, &[("Executables/a.bin", b"eapp"), ("../out.txt", b"x")]);
-    assert!(library::prepare(&p, &d.join("cache")).is_err());
+    assert!(library::prepare(&p, &d.join("cache"), &mut |_, _| true).is_err());
     assert!(!d.join("out.txt").exists() && !d.join("cache/out.txt").exists());
 }
 #[test]
@@ -84,7 +84,7 @@ for n, data in kinds.items():
     let want = temp("deflate-want");
     let ok = std::process::Command::new("python3").args(["-I", "-c", script]).arg(&p).arg(&want).status();
     if !ok.is_ok_and(|s| s.success()) { return; }
-    let b = library::prepare(&p, &temp("deflate-cache")).unwrap();
+    let b = library::prepare(&p, &temp("deflate-cache"), &mut |_, _| true).unwrap();
     let mut n = 0;
     for e in std::fs::read_dir(&want).unwrap().flatten() {
         let name = e.file_name().into_string().unwrap().replace(".want", ".dat");
@@ -231,4 +231,62 @@ mod sound {
             if let Some(mut a) = media::Aac::open(std::sync::Arc::new(d)) { let mut out = Vec::new(); while a.more(&mut out) && out.len() < 1 << 20 {} }
         }
     }
+}
+
+#[test]
+fn unpacking_can_be_given_up_and_old_games_make_room() {
+    let d = temp("cancel");
+    let big = vec![7u8; 900_000];
+    let p = ipg(&d, &[("Executables/a.bin", b"eapp1234"), ("Data/x", &big)]);
+    let cache = temp("cancel-cache");
+    let mut heard = Vec::new();
+    let e = library::prepare(&p, &cache, &mut |done, all| { heard.push((done, all)); done < 300_000 }).unwrap_err();
+    assert!(library::cancelled(&e) && !library::no_room(&e));
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0, "nothing half done is left");
+    assert!(heard.iter().all(|h| h.1 == 900_008) && heard.windows(2).all(|w| w[0].0 < w[1].0));
+    let b = library::prepare(&p, &cache, &mut |_, _| true).unwrap();
+    for keep in ["Something else", "Notes-old"] { std::fs::create_dir(cache.join(keep)).unwrap(); }
+    std::fs::create_dir(cache.join("Gone-123")).unwrap();
+    library::tidy(&cache, &library::scan(&d));
+    assert!(b.exists() && cache.join("Something else").exists() && cache.join("Notes-old").exists() && !cache.join("Gone-123").exists());
+    std::fs::remove_file(&p).unwrap();
+    library::tidy(&cache, &library::scan(&d));
+    assert!(!b.exists());
+}
+#[test]
+fn options_are_kept_and_a_first_choice_stays_open() {
+    use crate::Options;
+    let d = temp("options");
+    assert_eq!(Options::read(&d, "A", true), Options { fill: false, sound: true, touch: true, safe: false });
+    Options::make_safe(&d, "A");
+    assert_eq!(Options::read(&d, "A", true), Options { fill: false, sound: true, touch: true, safe: true });
+    let o = Options { fill: true, sound: false, touch: false, safe: false };
+    o.write(&d, "A");
+    assert_eq!(Options::read(&d, "A", true), o);
+    Options::make_safe(&d, "A");
+    assert_eq!(Options::read(&d, "A", true), Options { safe: true, ..o });
+    std::fs::write(d.join("Games/B"), "wheel=touch\n").unwrap(); // from 0.3.0
+    assert_eq!(Options::read(&d, "B", false), Options { touch: true, ..o });
+}
+#[test]
+fn the_wheel_steps_as_q2_pods_menus_do() {
+    use crate::{sensitivity, Dial};
+    for (text, want) in [("", 50), ("[Q2POD]\nWHEELSENSITIVITY=100\n", 100), ("[SYSSET]\nWHEELSENSITIVITY=100\n", 50), ("[Q2POD]\r\n WHEELSENSITIVITY = 25 \r\n", 25), ("[Q2POD]\nWHEELSENSITIVITY=0", 50), ("[Q2POD]\nWHEELSENSITIVITY=x", 50)] { assert_eq!(sensitivity(text), want, "{text:?}"); }
+    let mut d = Dial::new("");
+    assert_eq!([-20, -7, -1, -56, 30, 26].map(|n| d.turn(n)), [0, 0, 1, 2, -1, -1]);
+}
+#[test]
+fn scripts_for_trace() {
+    use crate::{steps, Step::*};
+    use litewheel_core::sys::eapp::EappKey;
+    assert_eq!(steps("9:w-4 2:centre*5 3:t- 4:t200").unwrap(), [(2, Key(EappKey::Action, true)), (3, Finger(None)), (4, Finger(Some(200))), (7, Key(EappKey::Action, false)), (9, Wheel(-4))]);
+    for bad in ["centre", "x:centre", "1:jump", "1:w", "1:t300"] { assert!(steps(bad).is_err(), "{bad}"); }
+}
+
+#[test]
+fn every_text_to_translate_is_one_the_app_shows() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source: String = ["main.rs", "covers.rs"].iter().map(|f| std::fs::read_to_string(root.join("src").join(f)).unwrap()).collect();
+    let texts = std::fs::read_to_string(root.join("../lang/texts.txt")).unwrap();
+    for t in texts.lines().skip(1) { let t = t.split('\t').next().unwrap(); assert!(source.contains(&format!("\"{t}\"")), "{t:?} is not in the app"); }
 }

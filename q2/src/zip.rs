@@ -82,8 +82,13 @@ impl Zip {
 
     pub fn find(&self, name: &str) -> Option<usize> { self.entries.iter().position(|e| e.name.rsplit('/').next() == Some(name)) }
 
+    /// What it all comes to, unpacked.
+    pub fn size(&self) -> u64 { self.entries.iter().map(|e| e.size as u64).sum() }
+
     /// Write every file under `to`. Names that would leave it are refused.
-    pub fn unpack(&self, to: &Path) -> io::Result<()> {
+    /// `go_on` hears how many bytes are done, and ends it with false.
+    pub fn unpack(&self, to: &Path, go_on: &mut dyn FnMut(u64) -> bool) -> io::Result<()> {
+        let mut done = 0;
         for i in 0..self.entries.len() {
             let name = self.entries[i].name.clone();
             let rel = PathBuf::from(&name);
@@ -94,7 +99,11 @@ impl Zip {
             if name.ends_with('/') { std::fs::create_dir_all(&path)?; continue; }
             if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
             let mut file = std::fs::File::create(path)?;
-            self.copy(i, &mut |part| io::Write::write_all(&mut file, part))?;
+            self.copy(i, &mut |part| {
+                io::Write::write_all(&mut file, part)?;
+                done += part.len() as u64;
+                if go_on(done) { Ok(()) } else { Err(io::ErrorKind::ConnectionAborted.into()) }
+            })?;
         }
         Ok(())
     }

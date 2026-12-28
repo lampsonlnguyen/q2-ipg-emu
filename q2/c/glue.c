@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include "neaacdec.h"
 
@@ -26,6 +27,20 @@ unsigned char *q2_image(const unsigned char *data, int len, int *w, int *h) {
     return stbi_load_from_memory(data, len, w, h, &n, 3);
 }
 void q2_free(void *p) { free(p); }
+
+/* ---- the card ---- */
+/* Free megabytes where `path` is; -1 when that can't be told. */
+int q2_free_mb(const char *path) {
+    struct statvfs v;
+    if (statvfs(path, &v)) return -1;
+    unsigned long long mb = (unsigned long long)v.f_bavail * v.f_frsize >> 20;
+    return mb > 0x7fffffff ? 0x7fffffff : (int)mb;
+}
+/* Everything written to the card `path` is on reaches it. */
+void q2_sync(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { syncfs(fd); close(fd); }
+}
 
 /* ---- AAC, 16 bits ---- */
 void *q2_aac_open(unsigned char *config, unsigned long len, unsigned *rate, unsigned *channels) {

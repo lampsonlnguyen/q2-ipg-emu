@@ -22,13 +22,20 @@ pub struct Session {
     finished: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    /// Leave the recompiler out: slower, and one thing less to go wrong.
+    safe: Arc<AtomicBool>,
     commits: Arc<AtomicU32>,
     pub frames: Arc<AtomicU32>,
     pub frame: Vec<u32>,
+    before: Vec<u32>,
     wheel: i32,
     release: Vec<(EappKey, Instant)>,
     thread: Option<JoinHandle<()>>,
 }
+
+extern "C" { fn q2_code_at(from: usize, to: usize); }
+/// Tell a crash report where the recompiled code is.
+fn crash_range(e: &Eapp) { let c = e.recompiled_code(); unsafe { q2_code_at(c.start, c.end); } }
 
 pub fn load(bundle: &Path, saves: &Path) -> Result<Eapp, String> {
     let mut e = Eapp::from_bundle_dir(bundle).map_err(|e| e.to_string())?;
@@ -37,30 +44,46 @@ pub fn load(bundle: &Path, saves: &Path) -> Result<Eapp, String> {
 }
 
 impl Session {
-    pub fn start(bundle: &Path, saves: &Path, sound: bool) -> Result<Session, String> {
+    pub fn start(bundle: &Path, saves: &Path, sound: bool, safe: bool) -> Result<Session, String> {
         let mut e = load(bundle, saves)?;
+        if safe { e.set_recompile(false); }
         e.set_frame_rate(Some(30.0));
+        match e.recompiler_room() { Some(n) => eprintln!("recompiler: {} MB for code", n >> 20), None => eprintln!("no recompiler{}: the game runs interpreted, much slower", if safe { " (safe mode)" } else { "" }) }
+        crash_range(&e);
+        let safe = Arc::new(AtomicBool::new(e.recompiler_room().is_none()));
         let controls = e.take_controls().ok_or("no controls")?;
         let (dead, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let mut s = Session {
             by_touch: e.steers_by_touch(),
             keys: controls.keys, scroll: controls.wheel, render: e.render_callback(), sounds: e.audio_event_queue(), touch: e.wheel_touch_callback(), output: None,
             stop: e.stop_signal(), finished: e.finished_signal(), leave: e.leave_signal(), commits: e.save_commits(), frames: e.frame_seq(),
-            dead: dead.clone(), paused: paused.clone(), frame: Vec::new(), wheel: 0, release: Vec::new(), thread: None,
+            dead: dead.clone(), paused: paused.clone(), safe: safe.clone(), frame: Vec::new(), before: Vec::new(), wheel: 0, release: Vec::new(), thread: None,
         };
         s.sound(sound);
         let stop = s.stop.clone();
         s.thread = Some(std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
             while !stop.load(Relaxed) && !e.is_halted() {
                 if paused.load(Relaxed) { std::thread::sleep(Duration::from_millis(10)); continue; }
+                if safe.load(Relaxed) == e.recompiler_room().is_some() {
+                    e.set_recompile(!safe.load(Relaxed));
+                    if e.recompiler_room().is_none() { safe.store(true, Relaxed); }
+                    crash_range(&e);
+                }
                 if let Err(err) = e.run_cycles(200_000) { eprintln!("game stopped: {err:#010x?}"); break; }
             }
             if let Err(err) = e.flush_saves() { eprintln!("saves could not be written: {err}"); }
             dead.store(true, Relaxed);
+            unsafe { q2_code_at(0, 0); } // it goes with `e`
         }).map_err(|e| e.to_string())?);
         Ok(s)
     }
-    pub fn picture(&mut self) { (self.render)(&mut self.frame); }
+    /// Fetch the picture; false if it is the one there already.
+    pub fn picture(&mut self) -> bool {
+        std::mem::swap(&mut self.frame, &mut self.before);
+        (self.render)(&mut self.frame);
+        self.frame != self.before
+    }
+    pub fn set_safe(&self, on: bool) { self.safe.store(on, Relaxed); }
     pub fn key(&mut self, key: EappKey, down: bool) { if let Some(k) = self.keys.get_mut(&key) { k(down); } }
     /// A press long enough for the game to see at least one frame of it.
     pub fn tap(&mut self, key: EappKey) { self.key(key, true); self.release.push((key, Instant::now() + Duration::from_millis(110))); }

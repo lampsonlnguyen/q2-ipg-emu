@@ -12,17 +12,25 @@ use emit::{ctx, Gates, LOOK_BITS, OUT_INTERP, OUT_PLAIN};
 use ir::{Ins, Key, ALL};
 use std::collections::HashMap;
 
+/// Room for translated code: as much as helps, and what still works when
+/// there isn't that much address space (everything is forgotten more often).
 pub const CODE_BYTES: usize = 8 << 20;
+pub const CODE_BYTES_SMALL: usize = 2 << 20;
 const MAX_BLOCK: usize = 64;
 const PAGES: usize = 1 << 20;
-/// One bit for each word of a 32-bit address space, up to 512 MB of it: code
-/// lives below that. Only the parts in use take memory.
-const BITMAP: usize = 16 << 20;
+/// Where guest code can be: nothing outside is translated.
+const CODE_FROM: u32 = 1 << 28;
+const CODE_TO: u32 = 1 << 29;
+/// One bit for each word there. Only the parts in use take memory.
+const BITMAP: usize = (CODE_TO - CODE_FROM) as usize / 32;
 
 /// Memory the translated code can address: where it is, and its address as
 /// that code sees it (the same thing on the device).
-pub struct Arena { pub ptr: *mut u8, pub at: u32 }
-impl Arena { pub const BYTES: usize = CODE_BYTES + 4096 + (8 << LOOK_BITS) + PAGES * 8 + BITMAP; }
+pub struct Arena { pub ptr: *mut u8, pub at: u32, /** `CODE_BYTES`, or less */ pub code: usize }
+impl Arena {
+    /// What an arena with `code` bytes for code takes in all.
+    pub const fn bytes(code: usize) -> usize { code + 4096 + (8 << LOOK_BITS) + PAGES * 8 + BITMAP }
+}
 
 pub trait Machine {
     /// Call the code at `enter` with (`ctx`, `to`).
@@ -62,9 +70,9 @@ pub struct Jit<M: Machine> {
 pub struct Stats { pub blocks: u64, pub flushes: u64, pub leaves: u64, pub interp: u64, pub bytes: usize }
 
 impl<M: Machine> Jit<M> {
-    /// `arena`: `Arena::BYTES` zeroed bytes, within one 256 MB span.
+    /// `arena`: `Arena::bytes(code)` zeroed bytes, the code within one 256 MB span.
     pub fn new(arena: Arena, machine: M) -> Jit<M> {
-        assert_eq!(arena.at >> 28, (arena.at + CODE_BYTES as u32) >> 28);
+        assert_eq!(arena.at >> 28, (arena.at + arena.code as u32) >> 28);
         let mut j = Jit { machine, gates: Gates::default(), used: 0, fixed: 0, arena, blocks: HashMap::new(), refused: HashMap::new(), code: HashMap::new(), writable: HashMap::new(), stats: Stats::default() };
         let (code, gates) = emit::gates(j.arena.at, j.bitmap_at());
         j.gates = gates;
@@ -75,14 +83,15 @@ impl<M: Machine> Jit<M> {
         for (i, v) in [(ctx::LOOK, look), (ctx::READ, read), (ctx::WRITE, write)] { j.set_ctx(i, v); }
         j
     }
-    fn ctx_at(&self) -> u32 { self.arena.at + CODE_BYTES as u32 }
+    fn ctx_at(&self) -> u32 { self.arena.at + self.arena.code as u32 }
     fn look_at(&self) -> u32 { self.ctx_at() + 4096 }
     fn read_at(&self) -> u32 { self.look_at() + (8 << LOOK_BITS) }
     fn write_at(&self) -> u32 { self.read_at() + PAGES as u32 * 4 }
-    fn bitmap_at(&self) -> u32 { self.write_at() + PAGES as u32 * 4 }
+    /// Its word for guest address 0, which is before its start.
+    fn bitmap_at(&self) -> u32 { (self.write_at() + PAGES as u32 * 4).wrapping_sub((CODE_FROM >> 7) * 4) }
     fn word(&self, at: u32) -> *mut u32 {
         let off = (at - self.arena.at) as usize;
-        assert!(off + 4 <= Arena::BYTES);
+        assert!(off + 4 <= Arena::bytes(self.arena.code));
         unsafe { self.arena.ptr.add(off) as *mut u32 }
     }
     fn set(&mut self, at: u32, v: u32) { unsafe { self.word(at).write_volatile(v) } }
@@ -97,6 +106,7 @@ impl<M: Machine> Jit<M> {
         at
     }
 
+    pub fn arena(&self) -> &Arena { &self.arena }
     /// Let translated code reach guest memory at `guest` directly. All three
     /// numbers are multiples of 4096; `host` is an address it can use.
     pub fn map(&mut self, guest: u32, host: u32, bytes: u32, write: bool) {
@@ -139,13 +149,13 @@ impl<M: Machine> Jit<M> {
         let write = self.write_at();
         let bitmap = self.bitmap_at();
         for page in std::mem::take(&mut self.code).into_keys() {
-            for i in 0..32 { self.set(bitmap + (page * 32 + i) * 4, 0); }
+            for i in 0..32 { self.set(bitmap.wrapping_add((page * 32 + i) * 4), 0); }
             if let Some(d) = self.writable.remove(&page) { self.set(write + page * 4, d); }
         }
     }
 
     fn decode(g: &mut impl Guest, pc: u32, thumb: bool) -> Option<Ins> {
-        if pc >= 1 << 29 || g.stop(pc) { return None; }
+        if !(CODE_FROM..CODE_TO).contains(&pc) || g.stop(pc) { return None; }
         if thumb {
             let i = g.code16(pc)?;
             // a BL is two halves; leave them apart if the second has to be seen
@@ -196,7 +206,7 @@ impl<M: Machine> Jit<M> {
             if i.cond >= ir::AL { want &= !w; }
             want |= r;
         }
-        if self.used + 64 * 1024 > CODE_BYTES { self.forget(); }
+        if self.used + 64 * 1024 > self.arena.code { self.forget(); }
         let read = self.read_at();
         let at = self.arena.at + self.used as u32;
         let code = {
@@ -215,7 +225,7 @@ impl<M: Machine> Jit<M> {
             let row = &mut self.code.get_mut(&page).unwrap()[(w >> 7 & 31) as usize];
             *row |= 1 << (w >> 2 & 31);
             let v = *row;
-            let at = self.bitmap_at() + (w >> 7) * 4;
+            let at = self.bitmap_at().wrapping_add((w >> 7) * 4);
             self.set(at, v);
         }
         self.blocks.insert(key, at);
@@ -251,7 +261,7 @@ impl<M: Machine> Jit<M> {
             // out of budget: came straight back with nothing run
             if patch == OUT_PLAIN && self.ctx(ctx::CYC) == before { break Why::Budget; }
         };
-        for (i, v) in s.r.iter_mut().enumerate() { *v = unsafe { self.word(self.arena.at + CODE_BYTES as u32 + i as u32 * 4).read_volatile() }; }
+        for (i, v) in s.r.iter_mut().enumerate() { *v = unsafe { self.word(self.ctx_at() + i as u32 * 4).read_volatile() }; }
         s.flags = self.ctx(ctx::N) & 1 << 31 | ((self.ctx(ctx::Z) == 0) as u32) << 30 | self.ctx(ctx::C) << 29 | self.ctx(ctx::V) >> 3 & 1 << 28;
         (limit - self.ctx(ctx::CYC), why)
     }

@@ -4,6 +4,7 @@ use crate::screen::{mix, Canvas, H, W};
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 extern "C" {
     fn q2_image(data: *const u8, len: c_int, w: *mut c_int, h: *mut c_int) -> *mut u8;
@@ -72,33 +73,52 @@ fn padlock(c: &mut Canvas, cx: i32, cy: i32) {
     } }
 }
 
-pub struct Covers { have: HashMap<PathBuf, Vec<u32>>, states: HashMap<PathBuf, State>, cache: PathBuf }
+type Made = (PathBuf, Vec<u32>, State);
+/// What the list wants next, nearest first; None: time to stop.
+type Wishes = Arc<(Mutex<Option<Vec<(String, PathBuf)>>>, Condvar)>;
+
+/// Pictures are made on a thread of their own, so the list never waits for one.
+pub struct Covers { have: HashMap<PathBuf, Vec<u32>>, states: HashMap<PathBuf, State>, wishes: Wishes, made: mpsc::Receiver<Made>, at: usize, thread: Option<std::thread::JoinHandle<()>> }
+impl Drop for Covers {
+    fn drop(&mut self) { *self.wishes.0.lock().unwrap() = None; self.wishes.1.notify_one(); if let Some(t) = self.thread.take() { let _ = t.join(); } }
+}
 impl Covers {
-    pub fn new(cache: PathBuf) -> Covers { let _ = std::fs::create_dir_all(&cache); Covers { have: HashMap::new(), states: HashMap::new(), cache } }
-    /// Looked at once, when its cover is first needed.
-    pub fn state(&mut self, g: &Game) -> State { *self.states.entry(g.path.clone()).or_insert_with(|| library::state(&g.path)) }
-    fn load(&self, g: &Game) -> Vec<u32> {
-        let stamp = |p: &Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-        let beside: u64 = ["png", "jpg", "jpeg"].iter().map(|e| stamp(&PathBuf::from(format!("{}.{e}", if g.path.is_dir() { g.path.clone() } else { g.path.with_extension("") }.display())))).max().unwrap_or(0);
-        let file = self.cache.join(format!("{}-{}-{beside}.rgb", g.name, stamp(&g.path)));
-        if let Ok(d) = std::fs::read(&file) { if d.len() == SIDE * SIDE * 3 { return d.chunks_exact(3).map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect(); } }
-        let px = library::artwork(&g.path).and_then(|d| square(&d)).unwrap_or_else(|| tile(&g.name));
-        let _ = std::fs::write(&file, px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect::<Vec<_>>());
-        px
+    pub fn new(cache: PathBuf) -> Covers {
+        let _ = std::fs::create_dir_all(&cache);
+        let wishes: Wishes = Arc::new((Mutex::new(Some(Vec::new())), Condvar::new()));
+        let (send, made) = mpsc::channel();
+        let theirs = wishes.clone();
+        let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(move || loop {
+            let (name, path) = {
+                let mut w = theirs.0.lock().unwrap();
+                loop {
+                    match w.as_mut() { None => return, Some(list) if !list.is_empty() => break list.remove(0), _ => {} }
+                    w = theirs.1.wait(w).unwrap();
+                }
+            };
+            let state = library::state(&path);
+            let px = load(&cache, &name, &path);
+            if send.send((path, px, state)).is_err() { return; }
+        }).ok();
+        Covers { have: HashMap::new(), states: HashMap::new(), wishes, made, at: usize::MAX, thread }
     }
-    /// Load one picture near `at` that isn't there yet; true if it did.
+    /// Whether a game can run; looked at once.
+    pub fn state(&mut self, g: &Game) -> State { *self.states.entry(g.path.clone()).or_insert_with(|| library::state(&g.path)) }
+    /// Nothing more for now: a game is about to need the processor.
+    pub fn rest(&mut self) { if let Some(w) = self.wishes.0.lock().unwrap().as_mut() { w.clear(); } self.at = usize::MAX; }
+    /// Take in finished pictures and ask for those near `at`; true if one came.
     pub fn step(&mut self, games: &[Game], at: usize) -> bool {
-        for d in 0..=5i64 { for i in [at as i64 + d, at as i64 - d] {
-            let Some(g) = usize::try_from(i).ok().and_then(|i| games.get(i)) else { continue };
-            if !self.have.contains_key(&g.path) {
-                if self.have.len() > 24 { let keep: Vec<_> = games.iter().enumerate().filter(|(k, _)| k.abs_diff(at) <= 6).map(|(_, g)| g.path.clone()).collect(); self.have.retain(|p, _| keep.contains(p)); }
-                let px = self.load(g);
-                self.state(g);
-                self.have.insert(g.path.clone(), px);
-                return true;
-            }
-        } }
-        false
+        let mut came = false;
+        while let Ok((path, px, state)) = self.made.try_recv() { self.states.insert(path.clone(), state); self.have.insert(path, px); came = true; }
+        if at != self.at {
+            self.at = at;
+            if self.have.len() > 24 { let near: Vec<_> = games.iter().enumerate().filter(|(i, _)| i.abs_diff(at) <= 8).map(|(_, g)| &g.path).collect(); self.have.retain(|p, _| near.contains(&p)); }
+            let mut near: Vec<_> = games.iter().enumerate().filter(|(i, g)| i.abs_diff(at) <= 6 && !self.have.contains_key(&g.path)).collect();
+            near.sort_by_key(|(i, _)| i.abs_diff(at));
+            if let Some(w) = self.wishes.0.lock().unwrap().as_mut() { *w = near.into_iter().map(|(_, g)| (g.name.clone(), g.path.clone())).collect(); }
+            self.wishes.1.notify_one();
+        }
+        came
     }
 
     /// `at`: which game is in the middle; between whole numbers while turning.
@@ -115,8 +135,11 @@ impl Covers {
         }
         if let Some(g) = games.get(mid.max(0) as usize) { c.centre(262, true, &Canvas::fit(&g.name, true, 290), INK); }
         let state = games.get(mid.max(0) as usize).and_then(|g| self.states.get(&g.path));
-        let (note, color) = match state { Some(State::Locked) => ("Locked by FairPlay", 0xf6d04c), Some(State::Damaged) => ("Can't be read", 0xf6d04c), _ => (note, SOFT) };
-        c.centre(284, false, note, color);
+        match state {
+            Some(State::Locked) => { c.say(284, 300, false, "Locked by FairPlay", 0xf6d04c); }
+            Some(State::Damaged) => { c.say(284, 300, false, "Can't be read", 0xf6d04c); }
+            _ => c.centre(284, false, note, SOFT),
+        }
     }
     fn cover(&self, c: &mut Canvas, px: Option<&Vec<u32>>, off: f32) {
         let turn = off.clamp(-1.0, 1.0);
@@ -125,6 +148,9 @@ impl Covers {
         let size = 1.0 - 0.10 * side;
         let x = W as f32 / 2.0 + turn * 96.0 + (off - turn) * 40.0 - wide / 2.0;
         let dim = (side * 90.0) as u32;
+        // a column of the screen covers `across` columns of the picture
+        let across = SIDE as f32 / wide;
+        let samples = across.ceil().clamp(1.0, 3.0) as usize;
         for col in 0..wide as i32 {
             let sx = x as i32 + col;
             if sx < 0 || sx >= W as i32 { continue; }
@@ -132,20 +158,42 @@ impl Covers {
             // the edge nearer the middle is further away
             let near = if turn < 0.0 { 1.0 - t } else { t };
             let tall = SIDE as f32 * size * (1.0 - 0.22 * side * (1.0 - near));
-            let u = ((t * SIDE as f32) as usize).min(SIDE - 1);
+            let us: [usize; 3] = std::array::from_fn(|k| (((col as f32 + (k as f32 + 0.5) / samples as f32) * across) as usize).min(SIDE - 1));
             let top = FLOOR as f32 - 8.0 * side - tall;
             let step = SIDE as f32 / tall;
-            for row in 0..tall as i32 {
-                let y = top as i32 + row;
-                if y < 0 || y >= H as i32 { continue; }
-                let v = ((row as f32 + 0.5) * step) as usize;
-                let p = px.map_or(0x1b1f28, |px| px[v.min(SIDE - 1) * SIDE + u]);
-                c.px[y as usize * W + sx as usize] = mix(p, PAGE, dim);
+            let (from, to) = (top.floor() as i32, (top + tall).ceil() as i32);
+            for y in from.max(0)..to.min(H as i32) {
+                // how much of this pixel the cover's slanted edge takes
+                let part = ((y + 1) as f32).min(top + tall) - (y as f32).max(top);
+                let v = ((y as f32 + 0.5 - top) * step - 0.5).clamp(0.0, SIDE as f32 - 1.0);
+                let (v0, fv) = (v as usize, (v.fract() * 256.0) as u32);
+                let v1 = (v0 + 1).min(SIDE - 1);
+                let p = match px {
+                    None => 0x1b1f28,
+                    Some(px) => {
+                        let at = |k: usize| { let u = us[k]; if fv < 8 { px[v0 * SIDE + u] } else { mix(px[v0 * SIDE + u], px[v1 * SIDE + u], fv) } };
+                        match samples { 1 => at(0), 2 => mix(at(0), at(1), 128), _ => mix(mix(at(0), at(2), 128), at(1), 85) }
+                    }
+                };
+                let p = mix(p, PAGE, dim);
+                let out = &mut c.px[y as usize * W + sx as usize];
+                *out = if part >= 0.996 { p } else { mix(*out, p, (part.max(0.0) * 256.0) as u32) };
                 // the floor's reflection
-                let r = top as i32 + 2 * tall as i32 - row + 1;
-                let deep = tall as i32 - row;
+                let deep = to - 1 - y;
+                let r = to + deep + 1;
                 if deep < 44 && r < H as i32 { c.px[r as usize * W + sx as usize] = mix(p, PAGE, 190 + deep as u32 * 66 / 44); }
             }
         }
     }
+}
+
+fn load(cache: &Path, name: &str, path: &Path) -> Vec<u32> {
+    let stamp = |p: &Path| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let base = if path.is_dir() { path.to_path_buf() } else { path.with_extension("") };
+    let beside: u64 = ["png", "jpg", "jpeg"].iter().map(|e| stamp(&PathBuf::from(format!("{}.{e}", base.display())))).max().unwrap_or(0);
+    let file = cache.join(format!("{name}-{}-{beside}.rgb", stamp(path)));
+    if let Ok(d) = std::fs::read(&file) { if d.len() == SIDE * SIDE * 3 { return d.chunks_exact(3).map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect(); } }
+    let px = library::artwork(path).and_then(|d| square(&d)).unwrap_or_else(|| tile(name));
+    let _ = std::fs::write(&file, px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect::<Vec<_>>());
+    px
 }

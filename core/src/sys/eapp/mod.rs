@@ -3286,10 +3286,8 @@ impl Eapp {
         let index = gl.frames_presented;
         {
             let mut frame = self.render_state.lock().unwrap();
-            for (dst, px) in frame.iter_mut().zip(gl.framebuffer.chunks_exact(3)) {
-                // Opaque ARGB, as the live-GL path writes (Android blits it).
-                *dst = 0xff00_0000 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
-            }
+            let n = frame.len().min(gl.framebuffer.len());
+            frame[..n].copy_from_slice(&gl.framebuffer[..n]);
         }
         // Frontends that redraw on a new frame (Android) watch this.
         self.frame_seq.fetch_add(1, Ordering::Release);
@@ -3304,8 +3302,8 @@ impl Eapp {
         let hash = hasher.finish();
         let rgba: Vec<_> = gl
             .framebuffer
-            .chunks_exact(3)
-            .map(|p| rasterizer::Rgba8 { r: p[0], g: p[1], b: p[2], a: 255 })
+            .iter()
+            .map(|&p| rasterizer::Rgba8 { r: (p >> 16) as u8, g: (p >> 8) as u8, b: p as u8, a: 255 })
             .collect();
         if let Some(lg) = self.live_gl.as_mut() {
             lg.presented_buffer = rgba;
@@ -11859,10 +11857,14 @@ impl Eapp {
         thread_local! {
             static CACHE: std::cell::Cell<(u64, [u32; 6])> = std::cell::Cell::new((u64::MAX, [0; 6]));
         }
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let secs = if self.misc9_fixed_step.is_some() {
+            1_766_491_200 // repeatable runs stay on one minute of one day
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
         let fields = CACHE.with(|c| {
             let (at, fields) = c.get();
             if at == secs {

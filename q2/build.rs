@@ -1,4 +1,4 @@
-//! Compiles the C parts: faad2, stb_image and c/glue.c.
+//! Compiles the C parts: faad2, stb_image and q2/c.
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -9,7 +9,8 @@ fn main() {
     let faad = root.join("vendor/faad2");
     let mut files: Vec<PathBuf> = std::fs::read_dir(faad.join("libfaad")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "c")).collect();
     files.sort();
-    files.push(root.join("q2/c/glue.c"));
+    for f in ["glue.c", "crash.c", "q2_lang.c"] { files.push(root.join("q2/c").join(f)); }
+    println!("cargo:rerun-if-changed={}", root.join("q2/c/q2_lang.h").display());
     // Debian's headers have no list of missing functions for hard-float
     // NaN-2008 (the Q2's kind); nothing here uses such a function.
     std::fs::create_dir_all(out.join("inc/gnu")).unwrap();

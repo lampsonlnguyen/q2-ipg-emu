@@ -14,8 +14,12 @@ impl Rng {
     fn one_in(&mut self, n: u32) -> bool { self.below(n) == 0 }
 }
 
+fn rgba(p: u32) -> [u8; 4] { [(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8] }
+
 /// Barycentrics for every pixel, floats throughout.
-fn reference(gl: &mut RetailGl, [a, b, c]: [&Vertex; 3], textured: bool, draw_1_to_1: bool) {
+/// `before`: a triangle whose pixels are done already. `edge`: how far past an
+/// edge still counts, so that rounding doesn't break up a row that lies on it.
+fn reference(gl: &mut RetailGl, [a, b, c]: [&Vertex; 3], before: Option<[&Vertex; 3]>, edge: f32, textured: bool, draw_1_to_1: bool) {
     let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
     if area.abs() < 1e-6 { return; }
     let tex = if textured { gl.textures.get(&gl.bound_texture_u0) } else { None };
@@ -32,7 +36,13 @@ fn reference(gl: &mut RetailGl, [a, b, c]: [&Vertex; 3], textured: bool, draw_1_
             let w0 = ((b.x - fx) * (c.y - fy) - (c.x - fx) * (b.y - fy)) / area;
             let w1 = ((c.x - fx) * (a.y - fy) - (a.x - fx) * (c.y - fy)) / area;
             let w2 = 1.0 - w0 - w1;
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue; }
+            if w0 < -edge || w1 < -edge || w2 < -edge { continue; }
+            if let Some([a, b, c]) = before {
+                let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+                let w0 = ((b.x - fx) * (c.y - fy) - (c.x - fx) * (b.y - fy)) / area;
+                let w1 = ((c.x - fx) * (a.y - fy) - (a.x - fx) * (c.y - fy)) / area;
+                if w0 >= -edge && w1 >= -edge && 1.0 - w0 - w1 >= -edge { continue; }
+            }
             let mix = |f: &dyn Fn(&Vertex) -> f32| w0 * f(a) + w1 * f(b) + w2 * f(c);
             let mut rgb = [0, 1, 2].map(|i| (mix(&|p| p.rgb[i]) + 1e-5).clamp(0.0, 1.0) * 255.0);
             let vertex_alpha = mix(&|p| p.a).clamp(0.0, 1.0);
@@ -46,7 +56,7 @@ fn reference(gl: &mut RetailGl, [a, b, c]: [&Vertex; 3], textured: bool, draw_1_
                 if nearest { du = (du > TIE_U) as u8 as f32; dv = (dv > TIE_V) as u8 as f32; }
                 let mut sum = [0f32; 4];
                 for (px, py, w) in [(x0, y0, (1.0 - du) * (1.0 - dv)), (x0 + 1, y0, du * (1.0 - dv)), (x0, y0 + 1, (1.0 - du) * dv), (x0 + 1, y0 + 1, du * dv)] {
-                    let p = &t.rgba[(py.min(vr.1) * t.w + px.min(ur.1)) * 4..][..4];
+                    let p = rgba(t.px[py.min(vr.1) * t.w + px.min(ur.1)]);
                     let a = p[3] as f32 * w;
                     for i in 0..3 { sum[i] += p[i] as f32 * a; }
                     sum[3] += a;
@@ -61,10 +71,10 @@ fn reference(gl: &mut RetailGl, [a, b, c]: [&Vertex; 3], textured: bool, draw_1_
                 if alpha.round() < 8.0 { continue; }
             }
             let row = FB_HEIGHT - 1 - y;
-            for (i, d) in gl.framebuffer[(row * FB_WIDTH + x) * 3..][..3].iter_mut().enumerate() {
-                let k = alpha / 255.0;
-                *d = if additive { *d as f32 + rgb[i] * k } else { rgb[i] * k + *d as f32 * (1.0 - k) }.round().clamp(0.0, 255.0) as u8;
-            }
+            let d = &mut gl.framebuffer[row * FB_WIDTH + x];
+            let (k, under) = (alpha / 255.0, rgba(*d));
+            let [r, g, b] = [0, 1, 2].map(|i| if additive { under[i] as f32 + rgb[i] * k } else { rgb[i] * k + under[i] as f32 * (1.0 - k) }.round().clamp(0.0, 255.0) as u8);
+            *d = argb([r, g, b, 255]);
         }
     }
 }
@@ -72,15 +82,15 @@ fn reference(gl: &mut RetailGl, [a, b, c]: [&Vertex; 3], textured: bool, draw_1_
 fn scene(r: &mut Rng) -> (RetailGl, Vec<Vertex>, bool, bool) {
     let mut gl = RetailGl::new();
     let shade = r.next();
-    for (i, p) in gl.framebuffer.iter_mut().enumerate() { *p = (i as u32 / 7 * 13 ^ shade) as u8; }
+    for (i, p) in gl.framebuffer.iter_mut().enumerate() { let c = |k: u32| ((i as u32 * 3 + k) / 7 * 13 ^ shade) as u8; *p = argb([c(0), c(1), c(2), 255]); }
     let (w, h) = ([16, 64, 100, 256][r.below(4) as usize], [16, 64, 77, 256][r.below(4) as usize]);
     let kind = r.below(4); // opaque, cut-out, soft edges, coverage only
-    let rgba = (0..w * h).flat_map(|i| {
+    let px = (0..w * h).map(|i| {
         let (x, y) = (i % w, i / w);
         let a = match kind { 0 => 255, 1 => if (x / 5 + y / 3) % 2 == 0 { 255 } else { 0 }, _ => (x * 9 + y * 5) as u8 };
-        [(x * 7 + y) as u8, (y * 5) as u8, (x * 3 ^ y) as u8, a]
+        argb([(x * 7 + y) as u8, (y * 5) as u8, (x * 3 ^ y) as u8, a])
     }).collect();
-    gl.textures.insert(1, Texture { w, h, rgba, alpha_only: kind == 3 });
+    gl.textures.insert(1, Texture { w, h, px, alpha_only: kind == 3 });
     gl.bound_texture_u0 = 1;
     gl.pipeline = [0, 0, 0, 1, 8, 16, 17][r.below(7) as usize];
     if r.one_in(3) { gl.modulate = [r.unit(), r.unit(), r.unit(), if r.one_in(2) { 1.0 } else { r.unit() }]; }
@@ -110,17 +120,23 @@ fn scene(r: &mut Rng) -> (RetailGl, Vec<Vertex>, bool, bool) {
 fn spans_match_the_per_pixel_method() {
     let n: u32 = std::env::var("GL_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
     let (mut worst, mut drawn, mut far) = (0u32, 0u64, 0u64);
-    let mut total = 0u64;
+    let (mut total, mut rectangles) = (0u64, 0);
     for seed in 1..=n {
         let mut r = Rng(seed.wrapping_mul(0x9e37_79b9) | 1);
         let (mut gl, v, textured, one) = scene(&mut r);
         let before = gl.framebuffer.clone();
-        for t in [[0, 1, 2], [0, 2, 3]] { reference(&mut gl, t.map(|i| &v[i]), textured, one); }
+        let (first, second) = ([0, 1, 2].map(|i: usize| &v[i]), [0, 2, 3].map(|i: usize| &v[i]));
+        let whole = rectangle(first, second);
+        rectangles += whole.is_some() as u32;
+        let edge = if whole.is_some() { 4e-7 } else { 0.0 };
+        reference(&mut gl, first, None, edge, textured, one);
+        reference(&mut gl, second, whole.is_some().then_some(first), edge, textured, one);
         let want = std::mem::replace(&mut gl.framebuffer, before.clone());
-        for t in [[0usize, 1, 2], [0, 2, 3]] { gl.fill_triangle(&v[t[0]], &v[t[1]], &v[t[2]], textured, one); }
+        if whole.is_some() { gl.fill(first, whole, textured, one); } else { gl.fill(first, None, textured, one); gl.fill(second, None, textured, one); }
         let mut bad = 0;
-        for ((w, g), b) in want.iter().zip(&gl.framebuffer).zip(&before) {
-            let d = w.abs_diff(*g) as u32;
+        assert!(gl.framebuffer.iter().all(|p| p >> 24 == 255));
+        for ((w, g), b) in want.iter().zip(&gl.framebuffer).zip(&before).flat_map(|((w, g), b)| { let (w, g, b) = (rgba(*w), rgba(*g), rgba(*b)); [0, 1, 2].map(|i| ((w[i], g[i]), b[i])) }) {
+            let d = w.abs_diff(g) as u32;
             worst = worst.max(d);
             drawn += (w != b) as u64;
             bad += (d > 10) as u64; // up to 8 is a faint edge on either side of the alpha limit
@@ -130,7 +146,8 @@ fn spans_match_the_per_pixel_method() {
         // a few edge pixels may fall the other way; an area never may
         assert!(bad <= 60, "seed {seed}: {bad} channels off, textured {textured} 1:1 {one} pipe {} {:?} vs", gl.pipeline, v.iter().map(|p| (p.x, p.y, p.u, p.w, p.rgb, p.a)).collect::<Vec<_>>());
     }
-    println!("{n} scenes, {drawn} channels drawn, {far} more than 10 apart, average {:.3}, worst {worst}", total as f64 / drawn as f64);
+    assert!(rectangles > n / 4 && rectangles < n, "{} rectangles", rectangles);
+    println!("{n} scenes, {rectangles} rectangles, {drawn} channels drawn, {far} more than 10 apart, average {:.3}, worst {worst}", total as f64 / drawn as f64);
     assert!(far * 5000 < drawn && total * 2 < drawn, "too far apart: {} of {}, {} in all", far, drawn, total);
 }
 
@@ -171,7 +188,7 @@ fn uploads_read_every_format() {
                     (_, 0x8034) => [scale(p >> 11, 31), scale(p >> 6 & 31, 31), scale(p >> 1 & 31, 31), if p & 1 == 1 { 255 } else { 0 }],
                     _ => [p >> 12, p >> 8 & 15, p >> 4 & 15, p & 15].map(|v| (v * 17) as u8),
                 };
-                assert_eq!(t.rgba[i * 4..i * 4 + 4], want, "format {:#x} type {:#x} whole {} at {}", format, ty, whole, i);
+                assert_eq!(rgba(t.px[i]), want, "format {:#x} type {:#x} whole {} at {}", format, ty, whole, i);
             }
         }
         // four-bit paletted (RGBA8 colours), odd size, then a new palette alone
@@ -181,12 +198,12 @@ fn uploads_read_every_format() {
         for i in 0..w * h {
             let pair = bytes[64 + i / 2];
             let c = if i % 2 == 0 { pair >> 4 } else { pair & 15 } as usize;
-            assert_eq!(gl.textures[&4].rgba[i * 4..i * 4 + 4], bytes[c * 4..c * 4 + 4]);
+            assert_eq!(rgba(gl.textures[&4].px[i]), bytes[c * 4..c * 4 + 4]);
         }
         let first = gl.paletted_indices[&4].2.clone();
         gl.upload_paletted(&mut mem, w, h, 0x1100, 0x8b91, 64);
         assert_eq!(gl.paletted_indices[&4].2, first);
-        assert_eq!(gl.textures[&4].rgba[..4], bytes[0x100 + first[0] as usize * 4..][..4]);
+        assert_eq!(rgba(gl.textures[&4].px[0]), bytes[0x100 + first[0] as usize * 4..][..4]);
     }
 }
 
@@ -204,4 +221,26 @@ fn deletes_free_only_names_given_out() {
     ram.w32(0x1044, 0).unwrap();
     call(&mut gl, &mut ram, 29, [2, 0x1040, 0, 0]);
     assert!(gl.textures.len() == 2 && !gl.textures.contains_key(&2));
+}
+
+#[test]
+fn blending_is_exact() {
+    for alpha in 0..=255u32 { for s in (0..256u32).step_by(5) { for under in (0..256u32).step_by(3) {
+        let mut d = argb([under as u8, 255 - under as u8, under as u8, 255]);
+        blend(&mut d, pack([s, s, 255 - s]), alpha);
+        let want = |s: u32, d: u32| div255(s * alpha + d * (255 - alpha)) as u8;
+        assert_eq!(rgba(d), [want(s, under), want(s, 255 - under), want(255 - s, under), 255], "{s} over {under} by {alpha}");
+    } } }
+}
+#[test]
+fn only_upright_even_rectangles_are_filled_as_one() {
+    let v = |x: f32, y: f32| Vertex { x, y, u: x * 2.0, w: 9.0 - y, rgb: [1.0; 3], a: 1.0 };
+    let (tl, tr, bl, br) = (v(1.0, 2.0), v(5.0, 2.0), v(1.0, 9.0), v(5.0, 9.0));
+    for (s, t, want) in [
+        ([&tl, &tr, &br], [&tl, &br, &bl], true), ([&tl, &tr, &bl], [&tr, &bl, &br], true), ([&bl, &tl, &tr], [&br, &bl, &tr], true),
+        ([&tl, &tr, &br], [&tl, &tr, &br], false), ([&tl, &tr, &br], [&tl, &tr, &bl], false),
+    ] { assert_eq!(rectangle(s, t).is_some(), want); }
+    for other in [Vertex { u: 3.0, ..v(1.0, 9.0) }, Vertex { a: 0.5, ..v(1.0, 9.0) }, Vertex { rgb: [0.0; 3], ..v(1.0, 9.0) }, v(1.5, 9.0), v(1.0, f32::NAN)] {
+        assert!(rectangle([&tl, &tr, &br], [&tl, &br, &other]).is_none());
+    }
 }

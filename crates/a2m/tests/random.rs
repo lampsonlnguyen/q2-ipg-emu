@@ -131,12 +131,13 @@ fn check(seed: u32) -> (u64, u64) {
     let steps = 900u32;
     for _ in 0..steps { assert!(cpu.step(&mut one)); }
 
-    let mut space = vec![0u64; Arena::BYTES / 8 + 1];
+    let code = if seed % 2 == 0 { a2m::CODE_BYTES } else { a2m::CODE_BYTES_SMALL };
+    let mut space = vec![0u64; Arena::bytes(code) / 8 + 1];
     let ptr = space.as_mut_ptr() as *mut u8;
     let mut sim = Sim::default();
-    sim.regions.push((0x4000_0000, ptr, Arena::BYTES));
+    sim.regions.push((0x4000_0000, ptr, Arena::bytes(code)));
     sim.regions.push((0x6000_0000, two.ram.as_mut_ptr(), RAM));
-    let mut jit = Jit::new(Arena { ptr, at: 0x4000_0000 }, sim);
+    let mut jit = Jit::new(Arena { ptr, at: 0x4000_0000, code }, sim);
     let holes = r.next();
     for page in 0..1u32 << 20 {
         if (page.wrapping_mul(0x9e37_79b1) >> 20) & 15 == holes & 15 { continue; } // left to the interpreter

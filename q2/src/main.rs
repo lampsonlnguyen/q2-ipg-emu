@@ -2,9 +2,16 @@
 //!
 //!   q2-ipg-emu                                   the app
 //!   q2-ipg-emu --bench GAME SECONDS [SHOT.ppm]   speed test, unthrottled
-//!   q2-ipg-emu --trace GAME FRAMES [SOUND.wav]   a checksum of each picture, and the sound
+//!   q2-ipg-emu --trace GAME FRAMES [SOUND.wav|-] [SCRIPT [SHOTS]]
+//!                                                a checksum of each picture, and the sound
+//!
+//! SCRIPT plays the game by itself, the same way each time: steps with a space
+//! between, each FRAME:WHAT. WHAT is centre, menu, play, prev or next (held for
+//! 3 frames, or `*N`), wN (N wheel detents, + clockwise), tN (a finger at N of
+//! 256 on the wheel; `t-` lifts it) or shot (SHOTS/FRAME.ppm).
 #![cfg_attr(target_arch = "mips", no_main)]
 mod covers;
+mod lang;
 mod library;
 mod media;
 mod play;
@@ -32,69 +39,116 @@ const PAGE: u32 = 0x14171d;
 const LIT: u32 = 0x2f6fde;
 
 /// Kept for all games (`settings`) and for one (`Games/<game>`; a card can't hold both `settings` and `Settings`), as "key=value" lines.
-#[derive(Clone, Copy, PartialEq)]
-struct Options { fill: bool, sound: bool, touch: bool }
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Options { fill: bool, sound: bool, touch: bool, safe: bool }
 impl Options {
-    fn read(data: &Path, name: &str) -> Options {
-        let has = |f: PathBuf, line: &str| std::fs::read_to_string(f).unwrap_or_default().lines().any(|l| l.trim() == line);
-        Options { fill: has(data.join("settings"), "picture=fill"), sound: !has(data.join("settings"), "sound=music"), touch: has(data.join("Games").join(name), "wheel=touch") }
+    /// `touch`: what the wheel does in a game nothing is kept for yet.
+    fn read(data: &Path, name: &str, touch: bool) -> Options {
+        let text = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default();
+        let (all, one) = (text(data.join("settings")), text(data.join("Games").join(name)));
+        let get = |t: &str, key: &str| t.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=').map(str::to_string));
+        Options { fill: get(&all, "picture").is_some_and(|v| v == "fill"), sound: get(&all, "sound").is_none_or(|v| v != "music"), touch: get(&one, "wheel").map_or(touch, |v| v == "touch"), safe: get(&one, "speed").is_some_and(|v| v == "safe") }
+    }
+    /// Only that: what the wheel does may not have been chosen yet.
+    fn make_safe(data: &Path, name: &str) {
+        let file = data.join("Games").join(name);
+        let kept: String = std::fs::read_to_string(&file).unwrap_or_default().lines().filter(|l| !l.starts_with("speed=")).map(|l| format!("{l}\n")).collect();
+        let _ = std::fs::create_dir_all(data.join("Games")).and_then(|_| std::fs::write(&file, kept + "speed=safe\n"));
     }
     fn write(&self, data: &Path, name: &str) {
-        let _ = std::fs::write(data.join("settings"), format!("picture={}\nsound={}\n", if self.fill { "fill" } else { "original" }, if self.sound { "game" } else { "music" }));
         let _ = std::fs::create_dir_all(data.join("Games"));
-        let _ = std::fs::write(data.join("Games").join(name), format!("wheel={}\n", if self.touch { "touch" } else { "turn" }));
+        for (file, text) in [
+            (data.join("settings"), format!("picture={}\nsound={}\n", if self.fill { "fill" } else { "original" }, if self.sound { "game" } else { "music" })),
+            (data.join("Games").join(name), format!("wheel={}\nspeed={}\n", if self.touch { "touch" } else { "turn" }, if self.safe { "safe" } else { "fast" })),
+        ] {
+            if std::fs::read_to_string(&file).is_ok_and(|t| t == text) { continue; }
+            // whole or not at all, should the power go
+            let mut new = file.clone().into_os_string(); new.push(".new");
+            if let Err(e) = std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, &file)) { eprintln!("{} could not be written: {e}", file.display()); }
+        }
     }
 }
 
-struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, games: PathBuf, data: PathBuf }
+/// Wheel travel to steps through a list, as Q2 Pod's own menus count them: 28
+/// units (of 200 a turn) at its Wheel Sensitivity of 50%, its default.
+struct Dial { per: i32, turned: i32, last: Instant }
+impl Dial {
+    fn new(config: &str) -> Dial { Dial { per: (1400 / sensitivity(config)).max(3), turned: 0, last: Instant::now() } }
+    /// `n` positive is anticlockwise; steps are positive clockwise.
+    fn turn(&mut self, n: i32) -> i32 {
+        if self.last.elapsed() > Duration::from_millis(500) { self.turned = 0; } // a part step is forgotten
+        self.last = Instant::now();
+        self.turned -= n;
+        let steps = self.turned / self.per;
+        self.turned -= steps * self.per;
+        steps
+    }
+}
+fn sensitivity(config: &str) -> i32 {
+    let mut ours = false;
+    for l in config.lines().map(str::trim) {
+        if l.starts_with('[') { ours = l == "[Q2POD]"; }
+        else if let (true, Some(("WHEELSENSITIVITY", v))) = (ours, l.split_once('=').map(|(k, v)| (k.trim(), v.trim()))) { return v.parse().ok().filter(|v| (10..=200).contains(v)).unwrap_or(50); }
+    }
+    50
+}
+
+struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, dial: Dial, games: PathBuf, data: PathBuf }
 
 impl App {
     fn show(&mut self) { self.panel.show(&self.canvas); }
-    fn message(&mut self, title: &str, text: &str) {
+    /// `name`, as it is, over a title and text in the player's language.
+    fn message(&mut self, name: &str, title: &str, text: &str) {
         self.canvas.clear(PAGE);
-        self.canvas.centre(120, true, title, INK);
-        self.canvas.wrapped(152, 290, text, SOFT);
+        self.canvas.centre(86, false, &Canvas::fit(name, false, 290), SOFT);
+        let y = self.canvas.say(128, 310, true, title, INK);
+        if !text.is_empty() { self.canvas.say(y + 10, 290, false, text, SOFT); }
         self.show();
     }
-    fn hold_message(&mut self, title: &str, text: &str) {
-        self.message(title, text);
+    /// Until a press. `detail`: more about it, for whoever knows English.
+    fn hold_message(&mut self, name: &str, title: &str, text: &str, detail: &str) {
+        self.message(name, title, text);
+        if !detail.is_empty() { self.canvas.wrapped(240, 280, detail, 0x6a7382); self.show(); }
         while !q2::QUIT.load(Relaxed) {
             if self.input.wait(200).iter().any(|e| matches!(e, Event::Key(CENTRE, false) | Event::Key(RETURN, false) | Event::Up(..))) { return; }
         }
     }
-    /// A list driven by wheel, Centre, Return and taps. None: Return.
-    fn choose(&mut self, title: &str, rows: &[String], mut at: usize, over_game: bool) -> Option<usize> {
-        const TOP: i32 = 74;
-        const ROW: i32 = 30;
-        const SHOWN: usize = 7;
-        let (mut turned, mut dirty) = (0, true);
-        let under = over_game.then(|| self.canvas.px.clone());
+    /// A list driven by wheel, Centre, Return and taps; each row is a text and
+    /// what it is set to. None: Return.
+    fn choose(&mut self, name: &str, title: &str, rows: &[(&str, &str)], mut at: usize) -> Option<usize> {
+        const ROW: i32 = 34;
+        const LEFT: i32 = 30;
+        let high = 56 + if title.is_empty() { 0 } else { 26 } + rows.len() as i32 * ROW;
+        let top = (screen::H as i32 - high) / 2;
+        let first = top + high - 10 - rows.len() as i32 * ROW;
+        let mut dirty = true;
+        self.canvas.dim();
+        self.canvas.panel(LEFT - 10, top, W as i32 - 2 * LEFT + 20, high, 16, 0x1b1f28);
+        self.canvas.centre(top + 30, true, &Canvas::fit(name, true, 280), INK);
+        if !title.is_empty() { self.canvas.say(top + 54, 290, false, title, SOFT); }
         while !q2::QUIT.load(Relaxed) {
-            let first = at.saturating_sub(SHOWN / 2).min(rows.len().saturating_sub(SHOWN));
             if dirty {
-                match &under { Some(px) => { self.canvas.px.copy_from_slice(px); self.canvas.dim(); } None => self.canvas.clear(PAGE) }
-                self.canvas.centre(46, true, title, INK);
-                for (i, name) in rows.iter().enumerate().skip(first).take(SHOWN) {
-                    let y = TOP + (i - first) as i32 * ROW;
-                    if i == at { self.canvas.rect(34, y - 5, W as i32 - 68, ROW - 3, LIT); }
-                    self.canvas.text(46, y + 14, false, &Canvas::fit(name, false, W as i32 - 92), if i == at { INK } else { SOFT });
+                for (i, (text, value)) in rows.iter().enumerate() {
+                    let y = first + i as i32 * ROW;
+                    self.canvas.rect(LEFT, y, W as i32 - 2 * LEFT, ROW, 0x1b1f28);
+                    if i == at { self.canvas.panel(LEFT, y + 1, W as i32 - 2 * LEFT, ROW - 2, 9, LIT); }
+                    let (a, b) = if i == at { (INK, 0xd5e2fb) } else { (0xc9cfda, SOFT) };
+                    self.canvas.word(LEFT + 14, y + 22, if value.is_empty() { 280 } else { 118 }, false, text, a);
+                    if !value.is_empty() { self.canvas.word(W as i32 - LEFT - 14, y + 22, 164, true, value, b); }
                 }
                 self.show();
                 dirty = false;
             }
-            for e in self.input.wait(100) {
+            for e in self.input.wait(200) {
                 match e {
                     Event::Wheel(n) => {
-                        turned -= n;
-                        let steps = turned / 20;
-                        turned -= steps * 20;
-                        let to = (at as i32 + steps).clamp(0, rows.len() as i32 - 1) as usize;
+                        let to = (at as i32 + self.dial.turn(n)).clamp(0, rows.len() as i32 - 1) as usize;
                         dirty |= to != at;
                         at = to;
                     }
                     Event::Key(CENTRE, false) => return Some(at),
                     Event::Key(RETURN, false) => return None,
-                    Event::Up(_, y) if y >= TOP - 5 => { let i = first + ((y - TOP + 5) / ROW) as usize; if i < rows.len() && i < first + SHOWN { return Some(i); } }
+                    Event::Up(_, y) if y >= first && y < first + rows.len() as i32 * ROW => return Some(((y - first) / ROW) as usize),
                     _ => {}
                 }
             }
@@ -105,21 +159,20 @@ impl App {
     /// Cover Flow. None: leave the app.
     fn browse(&mut self, games: &[library::Game], covers: &mut covers::Covers, start: usize) -> Option<usize> {
         let (mut to, mut at) = (start, start as f32);
-        let (mut turned, mut touch, mut dirty) = (0, None::<(i32, i32, bool)>, true);
+        let (mut touch, mut dirty) = (None::<(i32, i32, bool)>, true);
         while !q2::QUIT.load(Relaxed) {
             let moving = (to as f32 - at).abs() > 0.004;
             if moving { at += (to as f32 - at) * 0.28; dirty = true; } else if at != to as f32 { at = to as f32; dirty = true; }
-            if !moving { dirty |= covers.step(games, to); }
+            dirty |= covers.step(games, to);
             if dirty {
-                let note = format!("{} of {}", to + 1, games.len());
-                covers.draw(&mut self.canvas, games, at, &note);
+                covers.draw(&mut self.canvas, games, at, &format!("{} / {}", to + 1, games.len()));
                 self.show();
                 dirty = false;
             }
-            for e in self.input.wait(if moving { 8 } else { 40 }) {
+            for e in self.input.wait(if moving { 12 } else { 50 }) {
                 let step = |to: usize, n: i32| (to as i32 + n).clamp(0, games.len() as i32 - 1) as usize;
                 match e {
-                    Event::Wheel(n) => { turned -= n; let n = turned / 16; turned -= n * 16; to = step(to, n); }
+                    Event::Wheel(n) => to = step(to, self.dial.turn(n)),
                     Event::Key(PREV, true) => to = step(to, -1),
                     Event::Key(NEXT, true) => to = step(to, 1),
                     Event::Key(CENTRE, false) => return Some(to),
@@ -134,16 +187,57 @@ impl App {
         None
     }
 
-    fn play(&mut self, name: &str, path: &Path) {
-        self.message(&Canvas::fit(name, true, 300), "Loading... Tap the screen while playing for options.");
+    /// The game's folder, unpacked first if need be; None: the player gave up,
+    /// or has been told why not.
+    fn open(&mut self, name: &str, path: &Path) -> Option<PathBuf> {
+        self.message(name, "Loading...", "Tap the screen while playing for options.");
         let cache = self.data.join("Unpacked");
-        let bundle = match library::prepare(path, &cache) { Ok(b) => b, Err(e) => return self.hold_message("Can't open this game", &e.to_string()) };
+        let (panel, input, canvas) = (&mut self.panel, &self.input, &mut self.canvas);
+        let (mut shown, mut drawn) = (0, Instant::now());
+        let result = library::prepare(path, &cache, &mut |done, all| {
+            if drawn.elapsed() < Duration::from_millis(100) { return !q2::QUIT.load(Relaxed); }
+            drawn = Instant::now();
+            if input.wait(0).iter().any(|e| matches!(e, Event::Key(RETURN, false))) || q2::QUIT.load(Relaxed) { return false; }
+            let to = (done as f64 / all.max(1) as f64 * 220.0) as i32;
+            if to != shown {
+                shown = to;
+                canvas.panel(76, 206, 223, 8, 4, 0x2a303c);
+                if to >= 8 { canvas.panel(76, 206, to + 3, 8, 4, LIT); }
+                panel.show(canvas);
+            }
+            true
+        });
+        match result {
+            Ok(b) => Some(b),
+            Err(e) if library::cancelled(&e) => None,
+            Err(e) if library::no_room(&e) => { self.hold_message(name, "Not enough room on the card", "", ""); None }
+            Err(e) => { eprintln!("can't open {}: {e}", path.display()); self.hold_message(name, "Can't open this game", "", &e.to_string()); None }
+        }
+    }
+
+    fn play(&mut self, name: &str, path: &Path) {
+        let running = self.data.join("running");
+        // Still there from last time: that game took the app down with it.
+        if std::fs::read_to_string(&running).is_ok_and(|n| n == name) {
+            eprintln!("{name} did not end as it should last time");
+            self.canvas.clear(PAGE);
+            let picked = self.choose(name, "It closed unexpectedly last time.", &[("Try again", ""), ("Safe mode (slower)", ""), ("Cancel", "")], 0);
+            if !matches!(picked, Some(0 | 1)) { return; }
+            if picked == Some(1) { Options::make_safe(&self.data, name); }
+        }
+        let Some(bundle) = self.open(name, path) else { return };
+        let _ = std::fs::write(&running, name);
+        self.play_in(name, &bundle);
+        let _ = std::fs::remove_file(&running);
+    }
+    fn play_in(&mut self, name: &str, bundle: &Path) {
         let saves = self.data.join("Saves").join(name);
-        let mut opt = Options::read(&self.data, name);
-        let mut s = match Session::start(&bundle, &saves, opt.sound) { Ok(s) => s, Err(e) => return self.hold_message("Can't start this game", &e) };
-        if !self.data.join("Games").join(name).exists() { opt.touch = s.by_touch; }
+        let before = Options::read(&self.data, name, false);
+        let mut s = match Session::start(bundle, &saves, before.sound, before.safe) { Ok(s) => s, Err(e) => { eprintln!("can't start: {e}"); return self.hold_message(name, "Can't open this game", "", &e) } };
+        let mut opt = Options::read(&self.data, name, s.by_touch);
         eprintln!("playing {name} from {}", bundle.display());
-        let (mut seen, mut touch, mut clock, mut frames) = (0, None::<(i32, i32, bool)>, Instant::now(), 0);
+        let (mut seen, mut touch, mut force) = (0, None::<(i32, i32, bool)>, true);
+        let (mut clock, mut frames, mut last, mut slowest) = (Instant::now(), 0, Instant::now(), Duration::ZERO);
         let mut held: Vec<u32> = Vec::new();
         loop {
             if q2::QUIT.load(Relaxed) { s.quit(Duration::from_millis(1500)); return; }
@@ -177,17 +271,21 @@ impl App {
             }
             s.tick();
             let now = s.frames.load(Relaxed);
-            if now != seen {
+            if now != seen || force {
+                if now != seen { slowest = slowest.max(last.elapsed()); last = Instant::now(); }
                 frames += now.wrapping_sub(seen);
                 seen = now;
-                s.picture();
-                self.canvas.clear(0);
-                self.canvas.picture(&s.frame, opt.fill);
-                self.show();
+                if s.picture() || force { // a still picture stays where it is
+                    self.canvas.clear(0);
+                    self.canvas.picture(&s.frame, opt.fill);
+                    self.show();
+                }
+                force = false;
             }
             if clock.elapsed() >= Duration::from_secs(10) {
-                eprintln!("{:.1} frames a second", frames as f32 / clock.elapsed().as_secs_f32());
-                clock = Instant::now(); frames = 0;
+                let rss = std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().strip_suffix("kB")?.trim().parse::<u32>().ok()).unwrap_or(0);
+                eprintln!("{:.1} frames a second, longest wait {} ms, {} MB", frames as f32 / clock.elapsed().as_secs_f32(), slowest.as_millis(), rss >> 10);
+                clock = Instant::now(); frames = 0; slowest = Duration::ZERO;
             }
             if menu {
                 s.pause(true);
@@ -197,43 +295,50 @@ impl App {
                 loop {
                     self.canvas.clear(0);
                     self.canvas.picture(&s.frame, opt.fill);
-                    let rows = ["Resume".into(),
-                        format!("Sound: {}", if !sound::can_take_sound() { "needs a newer Q2 Pod" } else if opt.sound { "the game's" } else { "my music" }),
-                        format!("Picture: {}", if opt.fill { "fills the width" } else { "original size" }),
-                        format!("Wheel: {}", if opt.touch { "touch" } else { "turn and click" }),
-                        "Save and leave".into()];
-                    match self.choose(&Canvas::fit(name, true, 300), &rows, row, true) {
+                    let rows = [("Resume", ""),
+                        ("Sound", if !sound::can_take_sound() { "Update Q2 Pod" } else if opt.sound { "Game" } else { "My music" }),
+                        ("Picture", if opt.fill { "Full width" } else { "Original size" }),
+                        ("Wheel", if opt.touch { "Touch" } else { "Turn" }),
+                        ("Speed", if opt.safe { "Safe mode (slower)" } else { "Fast" }),
+                        ("Save and leave", "")];
+                    match self.choose(name, "", &rows, row) {
                         Some(1) => { row = 1; opt.sound = !opt.sound; s.sound(opt.sound); s.pause(true); }
                         Some(2) => { row = 2; opt.fill = !opt.fill; }
                         Some(3) => { row = 3; opt.touch = !opt.touch; }
-                        Some(4) => { self.message("Saving...", ""); s.quit(Duration::from_secs(2)); return; }
+                        Some(4) => { row = 4; opt.safe = !opt.safe; s.set_safe(opt.safe); }
+                        Some(5) => { self.message(name, "Saving...", ""); s.quit(Duration::from_secs(2)); return; }
                         _ => break,
                     }
                     opt.write(&self.data, name);
                 }
-                seen = seen.wrapping_sub(1); // draw the game again
+                (force, clock, frames, last, slowest) = (true, Instant::now(), 0, Instant::now(), Duration::ZERO);
+                seen = s.frames.load(Relaxed);
                 s.pause(false);
             }
         }
         let crashed = s.crashed();
         s.quit(Duration::ZERO);
-        if crashed { self.hold_message("The game stopped", "The details are in q2-ipg-emu.log on the card."); }
+        if crashed { self.hold_message(name, "The game stopped", "", "q2-ipg-emu.log"); }
     }
 
     fn run(&mut self) {
         let last = self.data.join("last");
         let mut covers = covers::Covers::new(self.data.join("Covers"));
+        let mut tidied = false;
         while !q2::QUIT.load(Relaxed) {
             let games = library::scan(&self.games);
-            if games.is_empty() { return self.hold_message("No games yet", "Copy your decrypted iPod games (.ipg files or game folders) into .emuhub/ROMs/ipod on the card."); }
+            if games.is_empty() { return self.hold_message("", "No games yet", "Copy your unlocked iPod games (.ipg) to this folder on the card:", ".emuhub/ROMs/ipod"); }
+            if !tidied { library::tidy(&self.data.join("Unpacked"), &games); tidied = true; }
             let was = std::fs::read_to_string(&last).unwrap_or_default();
             let at = games.iter().position(|g| g.name == was.trim()).unwrap_or(0);
             let Some(i) = self.browse(&games, &mut covers, at) else { return };
+            covers.rest();
             let _ = std::fs::write(&last, &games[i].name);
+            let name = &games[i].name;
             match covers.state(&games[i]) {
-                library::State::Ready => self.play(&games[i].name, &games[i].path),
-                library::State::Locked => self.hold_message("Locked by FairPlay", "This copy, as iTunes sold it, only opens on an iPod authorized for the account that bought it. iPod Games plays unlocked games only."),
-                library::State::Damaged => self.hold_message("Can't read this game", "No whole game was found in it. Try copying it to the card again."),
+                library::State::Ready => self.play(name, &games[i].path),
+                library::State::Locked => self.hold_message(name, "Locked by FairPlay", "Only unlocked games can be played.", ""),
+                library::State::Damaged => self.hold_message(name, "Can't be read", "", ""),
             }
         }
     }
@@ -253,7 +358,7 @@ fn picture(e: &litewheel_core::sys::eapp::Eapp) -> (usize, usize, Vec<u32>) {
 
 fn bench(game: &Path, seconds: f64, shot: Option<&String>) -> Result<(), String> {
     let tmp = std::env::temp_dir().join("q2-ipg-emu-bench");
-    let bundle = library::prepare(game, &tmp).map_err(|e| e.to_string())?;
+    let bundle = library::prepare(game, &tmp, &mut |_, _| true).map_err(|e| e.to_string())?;
     let mut e = play::load(&bundle, &tmp.join(format!("saves-{}", std::process::id())))?;
     let mut controls = e.take_controls().ok_or("no controls")?;
     let start = Instant::now();
@@ -269,23 +374,50 @@ fn bench(game: &Path, seconds: f64, shot: Option<&String>) -> Result<(), String>
     let peak = std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")).unwrap_or("").replace("VmHWM:", "").trim().to_string();
     let how = match e.recompiler_stats() { Some(s) => format!("recompiled: {} blocks, {} KB, {} restarts, {} left to the interpreter", s.blocks, s.bytes / 1024, s.flushes, s.interp), None => "interpreted".into() };
     println!("{n} game frames in {took:.1} s = {:.1} a second (30 is full speed); {:.1} million ARM instructions a second; peak memory {peak}; {how}", n as f64 / took, cycles as f64 / took / 1e6);
-    if let Some(path) = shot {
-        let (w, h, px) = picture(&e);
-        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for p in px { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]); }
-        std::fs::write(path, out).map_err(|e| e.to_string())?;
-    }
+    if let Some(path) = shot { ppm(&picture(&e), Path::new(path))?; }
     Ok(())
+}
+fn ppm((w, h, px): &(usize, usize, Vec<u32>), path: &Path) -> Result<(), String> {
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for p in px { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]); }
+    std::fs::write(path, out).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step { Key(EappKey, bool), Wheel(i32), Finger(Option<u8>), Shot }
+/// `--trace`'s script, as (frame, what), in order.
+fn steps(script: &str) -> Result<Vec<(u64, Step)>, String> {
+    let mut out = Vec::new();
+    for word in script.split_whitespace() {
+        let bad = || format!("can't read the step {word:?}");
+        let (at, what) = word.split_once(':').ok_or_else(bad)?;
+        let at: u64 = at.parse().map_err(|_| bad())?;
+        let (name, held) = match what.split_once('*') { Some((n, h)) => (n, h.parse().map_err(|_| bad())?), None => (what, 3) };
+        let key = match name { "centre" => Some(EappKey::Action), "menu" => Some(EappKey::Menu), "play" => Some(EappKey::Down), "prev" => Some(EappKey::Left), "next" => Some(EappKey::Right), _ => None };
+        match (key, name) {
+            (Some(k), _) => { out.push((at, Step::Key(k, true))); out.push((at + held, Step::Key(k, false))); }
+            (_, "shot") => out.push((at, Step::Shot)),
+            (_, "t-") => out.push((at, Step::Finger(None))),
+            _ if name.starts_with('w') => out.push((at, Step::Wheel(name[1..].parse().map_err(|_| bad())?))),
+            _ if name.starts_with('t') => out.push((at, Step::Finger(Some(name[1..].parse().map_err(|_| bad())?)))),
+            _ => return Err(bad()),
+        }
+    }
+    out.sort_by_key(|s| s.0);
+    Ok(out)
 }
 
 /// Print a checksum of the picture after each of `frames` game frames: the
 /// same with and without the recompiler (LITEWHEEL_JIT=0) means they agree.
-fn trace(game: &Path, frames: u64, wav: Option<&String>) -> Result<(), String> {
+fn trace(game: &Path, frames: u64, wav: Option<&String>, script: &str, shots: &Path) -> Result<(), String> {
+    let script = steps(script)?;
     std::env::set_var("LITEWHEEL_EAPP_FIXED_CLOCK", "1");
     let tmp = std::env::temp_dir().join("q2-ipg-emu-trace");
-    let bundle = library::prepare(game, &tmp).map_err(|e| e.to_string())?;
+    let bundle = library::prepare(game, &tmp, &mut |_, _| true).map_err(|e| e.to_string())?;
     let mut e = play::load(&bundle, &tmp.join(format!("saves-{}", std::process::id())))?;
     let sounds = e.audio_event_queue();
+    let mut controls = e.take_controls().ok_or("no controls")?;
+    let mut finger = e.wheel_touch_callback();
     let (mut mixer, mut sound) = (sound::Mixer::default(), Vec::<i16>::new());
     let (mut seen, mut steps) = (0, 0u64);
     while e.frame_count() < frames && !e.is_halted() && steps < 4_000_000_000 {
@@ -295,6 +427,14 @@ fn trace(game: &Path, frames: u64, wav: Option<&String>) -> Result<(), String> {
         seen = e.frame_count();
         let sum = picture(&e).2.iter().fold(0x811c_9dc5u32, |h, &p| (h ^ (p & 0xffffff)).wrapping_mul(0x0100_0193));
         println!("{seen} {sum:08x}");
+        for (_, what) in script.iter().filter(|s| s.0 == seen as u64) {
+            match *what {
+                Step::Key(k, down) => if let Some(f) = controls.keys.get_mut(&k) { f(down) },
+                Step::Wheel(n) => if let Some(f) = controls.wheel.as_mut() { f((0.0, n as f32 / 2.0)) },
+                Step::Finger(at) => finger(at),
+                Step::Shot => { let _ = std::fs::create_dir_all(shots); ppm(&picture(&e), &shots.join(format!("{seen:06}.ppm")))?; }
+            }
+        }
         if wav.is_some() {
             for s in sounds.lock().unwrap().drain(..) {
                 eprintln!("sound at {seen}: kind {} id {} volume {:.2} rate {:.2} {}", s.resource_type, s.resource_index, s.volume, s.rate, s.host_path.as_deref().and_then(Path::file_name).unwrap_or_default().to_string_lossy());
@@ -315,23 +455,31 @@ fn trace(game: &Path, frames: u64, wav: Option<&String>) -> Result<(), String> {
     Ok(())
 }
 
+extern "C" { fn q2_catch_crashes(); }
+
 fn start(args: Vec<String>) -> i32 {
     if args.get(1).is_some_and(|a| a == "--bench") {
         let (Some(game), Some(Ok(secs))) = (args.get(2), args.get(3).map(|s| s.parse())) else { eprintln!("usage: q2-ipg-emu --bench GAME SECONDS [SHOT.ppm]"); return 2 };
         return match bench(Path::new(game), secs, args.get(4)) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
     }
     if args.get(1).is_some_and(|a| a == "--trace") {
-        let (Some(game), Some(Ok(n))) = (args.get(2), args.get(3).map(|s| s.parse())) else { eprintln!("usage: q2-ipg-emu --trace GAME FRAMES [SOUND.wav]"); return 2 };
-        return match trace(Path::new(game), n, args.get(4)) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
+        let (Some(game), Some(Ok(n))) = (args.get(2), args.get(3).map(|s| s.parse())) else { eprintln!("usage: q2-ipg-emu --trace GAME FRAMES [SOUND.wav|-] [SCRIPT [SHOTS]]"); return 2 };
+        let text = |i: usize| args.get(i).map_or("", |s| s.as_str());
+        return match trace(Path::new(game), n, args.get(4).filter(|w| *w != "-"), text(5), Path::new(args.get(6).map_or(".", |s| s.as_str()))) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } };
     }
     let card = PathBuf::from(std::env::var_os("Q2_CARD_ROOT").unwrap_or_else(|| "/mnt/mmc".into()));
     let (games, data) = (card.join(".emuhub/ROMs/ipod"), card.join(".emuhub/q2-ipg-emu"));
     q2::log_to(&data);
     q2::catch_term();
+    unsafe { q2_catch_crashes(); }
     let _ = std::fs::create_dir_all(&games);
-    eprintln!("q2-ipg-emu {}", env!("CARGO_PKG_VERSION"));
+    let home = args.first().map(PathBuf::from).and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let config = PathBuf::from(std::env::var_os("Q2_DATA_ROOT").unwrap_or_else(|| "/mnt/data".into()));
+    let translated = lang::start(&config, &home.join("lang"));
+    eprintln!("q2-ipg-emu {}{}", env!("CARGO_PKG_VERSION"), if translated { ", translated" } else { "" });
+    let dial = Dial::new(&String::from_utf8_lossy(&std::fs::read(config.join("config.ini")).unwrap_or_default()));
     let (panel, input) = match (q2::Panel::open(), q2::Input::open()) { (Ok(p), Ok(i)) => (p, i), (p, i) => { eprintln!("display {:?}, input {:?}", p.err(), i.err()); return 1 } };
-    App { panel, input, canvas: Canvas::new(), games, data }.run();
+    App { panel, input, canvas: Canvas::new(), dial, games, data }.run();
     0
 }
 

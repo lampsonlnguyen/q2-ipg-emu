@@ -58,20 +58,51 @@ fn check_zip(zip: &Zip) -> io::Result<()> {
     Err(locked())
 }
 
+extern "C" {
+    fn q2_free_mb(path: *const std::os::raw::c_char) -> i32;
+    fn q2_sync(path: *const std::os::raw::c_char);
+}
+fn c_path(p: &Path) -> std::ffi::CString { use std::os::unix::ffi::OsStrExt; std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap_or_default() }
+
+/// Where an .ipg is unpacked: a changed file gets a new folder.
+fn unpacked(game: &Path, cache: &Path) -> io::Result<PathBuf> {
+    Ok(cache.join(format!("{}-{}", game.file_stem().unwrap_or_default().to_string_lossy(), fs::metadata(game)?.len())))
+}
+/// Drop what was unpacked for games that are gone or have changed.
+pub fn tidy(cache: &Path, games: &[Game]) {
+    let keep: Vec<PathBuf> = games.iter().filter_map(|g| unpacked(&g.path, cache).ok()).collect();
+    for e in fs::read_dir(cache).into_iter().flatten().flatten() {
+        let p = e.path();
+        // only folders named as `unpacked` names them
+        let ours = e.file_name().to_string_lossy().rsplit_once('-').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if ours && !keep.contains(&p) && e.file_type().is_ok_and(|t| t.is_dir()) { eprintln!("removing {}: its game is gone", p.display()); let _ = fs::remove_dir_all(&p); }
+    }
+}
+pub fn no_room(e: &io::Error) -> bool { e.kind() == io::ErrorKind::StorageFull || e.raw_os_error() == Some(28) }
+/// The player's own doing, not a failure.
+pub fn cancelled(e: &io::Error) -> bool { e.kind() == io::ErrorKind::ConnectionAborted }
+
 /// The bundle folder to run. An .ipg is unpacked once into `cache`, and only
 /// when its program is not encrypted, so a locked copy costs no card space.
-pub fn prepare(game: &Path, cache: &Path) -> io::Result<PathBuf> {
+/// `go_on` hears (done, all) in bytes, and cancels with false.
+pub fn prepare(game: &Path, cache: &Path, go_on: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<PathBuf> {
     if game.is_dir() { return check_bundle(game); }
-    let meta = fs::metadata(game)?;
-    let stem = game.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let to = cache.join(format!("{stem}-{}", meta.len()));
+    let to = unpacked(game, cache)?;
     if to.join(".complete").exists() { return bundle_in(&to).ok_or_else(none); }
     let zip = Zip::open(game)?;
     check_zip(&zip)?;
     let _ = fs::remove_dir_all(&to); // our own half-finished unpack, if any
     fs::create_dir_all(&to)?;
-    zip.unpack(&to)?;
-    fs::write(to.join(".complete"), b"")?;
+    let all = zip.size();
+    let free = unsafe { q2_free_mb(c_path(&to).as_ptr()) };
+    let result = if free >= 0 && (free as u64) < (all >> 20) + 8 { Err(io::ErrorKind::StorageFull.into()) } else {
+        zip.unpack(&to, &mut |done| go_on(done, all)).and_then(|_| {
+            // all of it is on the card before the mark that says so
+            unsafe { q2_sync(c_path(&to).as_ptr()); }
+            fs::write(to.join(".complete"), b"")
+        })
+    };
+    if let Err(e) = result { let _ = fs::remove_dir_all(&to); return Err(e); }
     bundle_in(&to).ok_or_else(none)
 }
 

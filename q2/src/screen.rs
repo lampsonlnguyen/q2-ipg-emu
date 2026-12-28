@@ -1,4 +1,5 @@
 //! A 375x320 canvas: text, boxes and the game's picture.
+use crate::lang;
 pub const W: usize = 375;
 pub const H: usize = 320;
 pub const GAME_W: usize = 320;
@@ -28,6 +29,37 @@ impl Canvas {
             let row = yy as usize * W;
             self.px[row + x.max(0) as usize..row + (x + w).clamp(0, W as i32) as usize].fill(c);
         }
+    }
+    /// A box with round corners, its edge smooth.
+    pub fn panel(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
+        for yy in y.max(0)..(y + h).min(H as i32) { for xx in x.max(0)..(x + w).min(W as i32) {
+            let (dx, dy) = ((x + r - xx).max(xx - (x + w - 1 - r)).max(0), (y + r - yy).max(yy - (y + h - 1 - r)).max(0));
+            let p = &mut self.px[yy as usize * W + xx as usize];
+            if dx == 0 || dy == 0 { *p = c; continue; }
+            let over = ((dx * dx + dy * dy) as f32).sqrt() - r as f32;
+            *p = mix(*p, c, ((0.5 - over).clamp(0.0, 1.0) * 256.0) as u32);
+        } }
+    }
+    /// The app's own words, in the player's language where there is one. `y` is
+    /// the first baseline; returns the next. `room`: the width to wrap in.
+    pub fn say(&mut self, y: i32, room: i32, big: bool, english: &str, color: u32) -> i32 {
+        let Some(lines) = lang::lines(english, big, room) else {
+            if big { self.centre(y, true, &Self::fit(english, true, room), color); return y + 24; }
+            return self.wrapped(y, room, english, color);
+        };
+        let mut top = y - if big { 16 } else { 12 };
+        for l in &lines { self.ink(l, (W as i32 - l.width()) / 2, top, color); top += l.height().max(if big { 24 } else { 19 }); }
+        top + if big { 16 } else { 12 }
+    }
+    /// One line of them with its left end at `x`, or its right end when `right`.
+    pub fn word(&mut self, x: i32, y: i32, room: i32, right: bool, english: &str, color: u32) {
+        match lang::lines(english, false, room).as_ref().and_then(|l| l.first()) {
+            Some(l) => self.ink(l, if right { x - l.width() } else { x }, y - 5 - l.height() / 2, color),
+            None => { let t = Self::fit(english, false, room); self.text(if right { x - Self::width(false, &t) } else { x }, y, false, &t, color) }
+        }
+    }
+    fn ink(&mut self, l: &lang::Line, x: i32, y: i32, color: u32) {
+        l.draw(x, y, &mut |x, y, a| if (0..W as i32).contains(&x) && (0..H as i32).contains(&y) { let p = &mut self.px[y as usize * W + x as usize]; *p = mix(*p, color, a + (a >> 7)); });
     }
     pub fn width(big: bool, s: &str) -> i32 { s.chars().map(|c| half(glyph(big, c) + 12)).sum() }
     pub fn text(&mut self, x: i32, y: i32, big: bool, s: &str, color: u32) {

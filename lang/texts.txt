@@ -1,0 +1,30 @@
+# sizes 18 14 12
+Loading...	18	310	1
+Tap the screen while playing for options.	14	290	3
+Can't open this game	18	310	2
+Not enough room on the card	18	310	2
+It closed unexpectedly last time.	14	290	1
+Try again	14	280	1
+Safe mode (slower)	14	164	1
+Cancel	14	280	1
+Saving...	18	310	1
+The game stopped	18	310	2
+No games yet	18	310	2
+Copy your unlocked iPod games (.ipg) to this folder on the card:	14	290	3
+Locked by FairPlay	18	300	1
+Only unlocked games can be played.	14	290	3
+Can't be read	18	300	1
+Resume	14	280	1
+Sound	14	118	1
+Game	14	164	1
+My music	14	164	1
+Update Q2 Pod	14	164	1
+Picture	14	118	1
+Original size	14	164	1
+Full width	14	164	1
+Wheel	14	118	1
+Turn	14	164	1
+Touch	14	164	1
+Speed	14	118	1
+Fast	14	164	1
+Save and leave	14	280	1

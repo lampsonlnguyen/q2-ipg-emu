@@ -26,19 +26,31 @@ mod machine {
         fn flush(&mut self, at: u32, bytes: usize) { unsafe { _flush_cache(at as *mut c_void, bytes as c_int, 3); } }
     }
     pub fn make() -> Option<(Arena, Cpu32)> {
-        const RWX: c_int = 7;
-        const PRIVATE_ANON: c_int = 0x0802;
-        let map = |len| { let p = unsafe { mmap(std::ptr::null_mut(), len, RWX, PRIVATE_ANON, -1, 0) }; (p as isize != -1).then_some(p as usize) };
-        let span = |at: usize| at >> 28 == (at + a2m::CODE_BYTES) >> 28; // what a MIPS jump can reach
-        let mut at = map(Arena::BYTES)?;
-        if !span(at) {
-            unsafe { munmap(at as *mut c_void, Arena::BYTES) };
-            at = map(Arena::BYTES + a2m::CODE_BYTES * 2)?;
-            if !span(at) { at = (at + a2m::CODE_BYTES * 2) & !0xfff; }
-            if !span(at) { return None; }
-        }
-        Some((Arena { ptr: at as *mut u8, at: at as u32 }, Cpu32))
+        [a2m::CODE_BYTES, a2m::CODE_BYTES_SMALL].iter().find_map(|&code| reserve(code)).map(|a| (a, Cpu32)).or_else(|| {
+            eprintln!("no room for the recompiler: {}\n{}", std::io::Error::last_os_error(), std::fs::read_to_string("/proc/self/maps").unwrap_or_default());
+            None
+        })
     }
+    fn reserve(code: usize) -> Option<Arena> {
+        const RWX: c_int = 7;
+        /// NORESERVE: most of it is never touched.
+        const PRIVATE_ANON: c_int = 0x0802 | 0x0400;
+        let bytes = Arena::bytes(code);
+        let map = |len| { let p = unsafe { mmap(std::ptr::null_mut(), len, RWX, PRIVATE_ANON, -1, 0) }; (p as isize != -1).then_some(p as usize) };
+        let unmap = |at: usize, len: usize| if len != 0 { unsafe { munmap(at as *mut c_void, len); } };
+        let span = |at: usize| at >> 28 == (at + code) >> 28; // what a MIPS jump can reach
+        let mut at = map(bytes)?;
+        if !span(at) { // take more, keep the part that is past the edge
+            unmap(at, bytes);
+            at = map(bytes + code)?;
+            let to = if span(at) { at } else { (at + code) & !((1 << 28) - 1) };
+            unmap(at, to - at);
+            unmap(to + bytes, at + code - to);
+            at = to;
+        }
+        Some(Arena { ptr: at as *mut u8, at: at as u32, code })
+    }
+    pub fn release(a: &Arena) { unsafe { munmap(a.ptr as *mut c_void, Arena::bytes(a.code)); } }
     pub fn host(p: *const u8, _: usize, _: &mut Cpu32) -> u32 { p as usize as u32 }
     pub type Kind = Cpu32;
 }
@@ -49,11 +61,13 @@ mod machine {
     pub type Kind = a2m::sim::Sim;
     pub fn make() -> Option<(Arena, Kind)> {
         if fliwheel_var("JIT").as_deref() != Ok("sim") { return None; }
-        let ptr = Box::leak(vec![0u64; Arena::BYTES / 8 + 1].into_boxed_slice()).as_mut_ptr() as *mut u8;
+        const BYTES: usize = Arena::bytes(a2m::CODE_BYTES);
+        let ptr = Box::leak(vec![0u64; BYTES / 8 + 1].into_boxed_slice()).as_mut_ptr() as *mut u8;
         let mut sim = a2m::sim::Sim::default();
-        sim.regions.push((0x4000_0000, ptr, Arena::BYTES));
-        Some((Arena { ptr, at: 0x4000_0000 }, sim))
+        sim.regions.push((0x4000_0000, ptr, BYTES));
+        Some((Arena { ptr, at: 0x4000_0000, code: a2m::CODE_BYTES }, sim))
     }
+    pub fn release(_: &Arena) {}
     pub fn host(p: *const u8, len: usize, sim: &mut Kind) -> u32 {
         let at = sim.regions.last().map_or(0x5000_0000, |r| (r.0 + r.2 as u32 + 0x1f_ffff) & !0xf_ffff);
         sim.regions.push((at, p as *mut u8, len));
@@ -70,6 +84,7 @@ mod machine {
         fn flush(&mut self, _: u32, _: usize) { match *self {} }
     }
     pub fn make() -> Option<(Arena, Kind)> { None }
+    pub fn release(_: &Arena) {}
     pub fn host(_: *const u8, _: usize, kind: &mut Kind) -> u32 { match *kind {} }
 }
 
@@ -108,6 +123,8 @@ pub(super) struct Recompiler {
 }
 // The arena and the guest's memory belong to the Eapp that owns this.
 unsafe impl Send for Recompiler {}
+
+impl Drop for Recompiler { fn drop(&mut self) { machine::release(self.jit.arena()); } }
 
 struct Code<'a> { bus: &'a EappBus, title: Title }
 #[derive(Clone, Copy)]
@@ -155,6 +172,7 @@ impl Recompiler {
         if bus.image_len % PAGE != 0 { jit.unmap(FILE_VMA_BASE + (bus.image_len & !(PAGE - 1))); }
         Some(Recompiler { jit, dma_host, dma_open: false, marked: 0 })
     }
+    pub fn code_room(&self) -> usize { self.jit.arena().code }
     pub fn stats(&self) -> a2m::Stats { self.jit.stats }
 
     /// Take in what the interpreter and the imports wrote.
@@ -255,4 +273,14 @@ impl Eapp {
         Ok(n)
     }
     pub fn recompiler_stats(&self) -> Option<a2m::Stats> { self.recompiler.as_ref().map(|r| r.stats()) }
+    /// Run recompiled, or leave everything to the interpreter; at any time.
+    pub fn set_recompile(&mut self, on: bool) {
+        if on != self.recompiler.is_some() { self.recompiler = if on { Recompiler::new(&self.bus) } else { None }; }
+    }
+    /// Where the recompiled code is, for a crash report.
+    pub fn recompiled_code(&self) -> std::ops::Range<usize> {
+        self.recompiler.as_ref().map_or(0..0, |r| { let a = r.jit.arena(); a.ptr as usize..a.ptr as usize + a.code })
+    }
+    /// Bytes set aside for recompiled code; None: this runs interpreted.
+    pub fn recompiler_room(&self) -> Option<usize> { self.recompiler.as_ref().map(|r| r.code_room()) }
 }
