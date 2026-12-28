@@ -2,7 +2,7 @@
 
 An emulator for iPod click-wheel games on the Shanling Q2 with Q2 Pod. It runs your own decrypted `.ipg` games; none are included.
 
-**New in this beta**
+**New since 0.3** (the app is the same as 0.4.0-beta.1)
 - **Faster:** a frame of Pac-Man takes about 40% less work.
 - **Wheel:** one notch is one game, as in Q2 Pod's menus, and it follows Q2 Pod's Wheel Sensitivity. Before, it skipped games.
 - **Crashes:** details go to the log, and the next start of that game offers a slower safe mode. Options has it too.
