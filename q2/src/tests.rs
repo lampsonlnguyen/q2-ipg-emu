@@ -257,23 +257,16 @@ fn unpacking_can_be_given_up_and_old_games_make_room() {
 fn options_are_kept_and_a_first_choice_stays_open() {
     use crate::Options;
     let d = temp("options");
-    assert_eq!(Options::read(&d, "A", true), Options { fill: false, sound: true, touch: true, safe: false });
+    assert_eq!(Options::read(&d, "A", true), Options { fill: false, sound: true, touch: true, safe: false, feel: 100 });
     Options::make_safe(&d, "A");
-    assert_eq!(Options::read(&d, "A", true), Options { fill: false, sound: true, touch: true, safe: true });
-    let o = Options { fill: true, sound: false, touch: false, safe: false };
+    assert_eq!(Options::read(&d, "A", true), Options { fill: false, sound: true, touch: true, safe: true, feel: 100 });
+    let o = Options { fill: true, sound: false, touch: false, safe: false, feel: 75 };
     o.write(&d, "A");
     assert_eq!(Options::read(&d, "A", true), o);
     Options::make_safe(&d, "A");
     assert_eq!(Options::read(&d, "A", true), Options { safe: true, ..o });
     std::fs::write(d.join("Games/B"), "wheel=touch\n").unwrap(); // from 0.3.0
-    assert_eq!(Options::read(&d, "B", false), Options { touch: true, ..o });
-}
-#[test]
-fn the_wheel_steps_as_q2_pods_menus_do() {
-    use crate::{sensitivity, Dial};
-    for (text, want) in [("", 50), ("[Q2POD]\nWHEELSENSITIVITY=100\n", 100), ("[SYSSET]\nWHEELSENSITIVITY=100\n", 50), ("[Q2POD]\r\n WHEELSENSITIVITY = 25 \r\n", 25), ("[Q2POD]\nWHEELSENSITIVITY=0", 50), ("[Q2POD]\nWHEELSENSITIVITY=x", 50)] { assert_eq!(sensitivity(text), want, "{text:?}"); }
-    let mut d = Dial::new("");
-    assert_eq!([-20, -7, -1, -56, 30, 26].map(|n| d.turn(n)), [0, 0, 1, 2, -1, -1]);
+    assert_eq!(Options::read(&d, "B", false), Options { touch: true, feel: 100, ..o });
 }
 #[test]
 fn scripts_for_trace() {

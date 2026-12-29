@@ -39,9 +39,16 @@ Options, while playing:
 
 If a game takes the app down, the next start of it says so and offers safe mode. What happened is in the log.
 
-The list and the options step as Q2 Pod's own menus do, at its **Wheel Sensitivity**. The app shows the language Q2 Pod is set to (33 so far, in [`lang/`](lang/); others are in English).
+The wheel, the screen and the buttons follow Q2 Pod's own rules, at its **Wheel Sensitivity**:
 
-Everything the app writes is in `.emuhub/q2-ipg-emu/`: `Saves/`, `Games/` (each game's wheel and speed), `Covers/` and `Unpacked/` (both can be deleted; they are made again), and `q2-ipg-emu.log` with the run before beside it.
+- **Lists:** a row takes the wheel travel it takes in Q2 Pod's menus. Lists of more than 16 games gather speed in a long spin. At an end, a step after a pause goes round.
+- **Games:** the travel of one Q2 Pod row is one step in a game's menu (8 of the iPod wheel's 96 detents), so a turn goes 60% as far as on an iPod at the default sensitivity. **Sensitivity** in the options changes that for one game, 50 to 200%.
+- **Screen:** covers follow the finger, 90 pixels each, and a flick goes on. In a game a swipe is one press however long, from 60 pixels. A touch that moves more than 10 pixels is not a tap.
+- A button press that brushes the wheel doesn't turn it.
+
+The app shows the language Q2 Pod is set to (33 so far, in [`lang/`](lang/); others are in English).
+
+Everything the app writes is in `.emuhub/q2-ipg-emu/`: `Saves/`, `Games/` (each game's wheel, sensitivity and speed), `Covers/` and `Unpacked/` (both can be deleted; they are made again), and `q2-ipg-emu.log` with the run before beside it.
 
 ## Speed
 

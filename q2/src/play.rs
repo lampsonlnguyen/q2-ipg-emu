@@ -28,7 +28,6 @@ pub struct Session {
     pub frames: Arc<AtomicU32>,
     pub frame: Vec<u32>,
     before: Vec<u32>,
-    wheel: i32,
     release: Vec<(EappKey, Instant)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -57,7 +56,7 @@ impl Session {
             by_touch: e.steers_by_touch(),
             keys: controls.keys, scroll: controls.wheel, render: e.render_callback(), sounds: e.audio_event_queue(), touch: e.wheel_touch_callback(), output: None,
             stop: e.stop_signal(), finished: e.finished_signal(), leave: e.leave_signal(), commits: e.save_commits(), frames: e.frame_seq(),
-            dead: dead.clone(), paused: paused.clone(), safe: safe.clone(), frame: Vec::new(), before: Vec::new(), wheel: 0, release: Vec::new(), thread: None,
+            dead: dead.clone(), paused: paused.clone(), safe: safe.clone(), frame: Vec::new(), before: Vec::new(), release: Vec::new(), thread: None,
         };
         s.sound(sound);
         let stop = s.stop.clone();
@@ -89,14 +88,8 @@ impl Session {
     /// A press long enough for the game to see at least one frame of it.
     pub fn tap(&mut self, key: EappKey) { self.key(key, true); self.release.push((key, Instant::now() + Duration::from_millis(110))); }
     pub fn release_all(&mut self) { self.release.clear(); for k in self.keys.values_mut() { k(false); } self.finger(None); }
-    /// `n`: Q2 wheel travel, 200 a turn, positive anticlockwise. The iPod has
-    /// 96 detents a turn; what doesn't fill one is kept for next time.
-    pub fn turn(&mut self, n: i32) {
-        self.wheel += n * 96;
-        let detents = self.wheel / 200;
-        self.wheel -= detents * 200;
-        if detents != 0 { if let Some(s) = self.scroll.as_mut() { s((0.0, -detents as f32 / 2.0)); } }
-    }
+    /// The iPod's wheel by this many of its 96 detents, positive anticlockwise.
+    pub fn turn(&mut self, detents: i32) { if detents != 0 { if let Some(s) = self.scroll.as_mut() { s((0.0, -detents as f32 / 2.0)); } } }
     pub fn tick(&mut self) {
         let now = Instant::now();
         let due: Vec<_> = self.release.iter().filter(|r| r.1 <= now).map(|r| r.0).collect();

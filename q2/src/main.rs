@@ -10,6 +10,7 @@
 //! 3 frames, or `*N`), wN (N wheel detents, + clockwise), tN (a finger at N of
 //! 256 on the wheel; `t-` lifts it) or shot (SHOTS/FRAME.ppm).
 #![cfg_attr(target_arch = "mips", no_main)]
+mod controls;
 mod covers;
 mod lang;
 mod library;
@@ -19,6 +20,7 @@ mod q2;
 mod screen;
 mod sound;
 mod zip;
+use controls::{cover_at, Dial, Drag, Finger, Held, Lift, Way};
 use litewheel_core::gui::TakeControls;
 use litewheel_core::sys::eapp::EappKey;
 use play::Session;
@@ -38,16 +40,19 @@ const SOFT: u32 = 0x9aa3b2;
 const PAGE: u32 = 0x14171d;
 const LIT: u32 = 0x2f6fde;
 
+/// How far the wheel goes in a game, of what Q2 Pod's menus make of it.
+const FEELS: [i32; 6] = [50, 75, 100, 125, 150, 200];
+
 /// Kept for all games (`settings`) and for one (`Games/<game>`; a card can't hold both `settings` and `Settings`), as "key=value" lines.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Options { fill: bool, sound: bool, touch: bool, safe: bool }
+struct Options { fill: bool, sound: bool, touch: bool, safe: bool, feel: i32 }
 impl Options {
     /// `touch`: what the wheel does in a game nothing is kept for yet.
     fn read(data: &Path, name: &str, touch: bool) -> Options {
         let text = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default();
         let (all, one) = (text(data.join("settings")), text(data.join("Games").join(name)));
         let get = |t: &str, key: &str| t.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=').map(str::to_string));
-        Options { fill: get(&all, "picture").is_some_and(|v| v == "fill"), sound: get(&all, "sound").is_none_or(|v| v != "music"), touch: get(&one, "wheel").map_or(touch, |v| v == "touch"), safe: get(&one, "speed").is_some_and(|v| v == "safe") }
+        Options { fill: get(&all, "picture").is_some_and(|v| v == "fill"), sound: get(&all, "sound").is_none_or(|v| v != "music"), touch: get(&one, "wheel").map_or(touch, |v| v == "touch"), safe: get(&one, "speed").is_some_and(|v| v == "safe"), feel: get(&one, "sensitivity").and_then(|v| v.parse().ok()).filter(|v| FEELS.contains(v)).unwrap_or(100) }
     }
     /// Only that: what the wheel does may not have been chosen yet.
     fn make_safe(data: &Path, name: &str) {
@@ -59,7 +64,7 @@ impl Options {
         let _ = std::fs::create_dir_all(data.join("Games"));
         for (file, text) in [
             (data.join("settings"), format!("picture={}\nsound={}\n", if self.fill { "fill" } else { "original" }, if self.sound { "game" } else { "music" })),
-            (data.join("Games").join(name), format!("wheel={}\nspeed={}\n", if self.touch { "touch" } else { "turn" }, if self.safe { "safe" } else { "fast" })),
+            (data.join("Games").join(name), format!("wheel={}\nspeed={}\nsensitivity={}\n", if self.touch { "touch" } else { "turn" }, if self.safe { "safe" } else { "fast" }, self.feel)),
         ] {
             if std::fs::read_to_string(&file).is_ok_and(|t| t == text) { continue; }
             // whole or not at all, should the power go
@@ -69,34 +74,12 @@ impl Options {
     }
 }
 
-/// Wheel travel to steps through a list, as Q2 Pod's own menus count them: 28
-/// units (of 200 a turn) at its Wheel Sensitivity of 50%, its default.
-struct Dial { per: i32, turned: i32, last: Instant }
-impl Dial {
-    fn new(config: &str) -> Dial { Dial { per: (1400 / sensitivity(config)).max(3), turned: 0, last: Instant::now() } }
-    /// `n` positive is anticlockwise; steps are positive clockwise.
-    fn turn(&mut self, n: i32) -> i32 {
-        if self.last.elapsed() > Duration::from_millis(500) { self.turned = 0; } // a part step is forgotten
-        self.last = Instant::now();
-        self.turned -= n;
-        let steps = self.turned / self.per;
-        self.turned -= steps * self.per;
-        steps
-    }
-}
-fn sensitivity(config: &str) -> i32 {
-    let mut ours = false;
-    for l in config.lines().map(str::trim) {
-        if l.starts_with('[') { ours = l == "[Q2POD]"; }
-        else if let (true, Some(("WHEELSENSITIVITY", v))) = (ours, l.split_once('=').map(|(k, v)| (k.trim(), v.trim()))) { return v.parse().ok().filter(|v| (10..=200).contains(v)).unwrap_or(50); }
-    }
-    50
-}
-
-struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, dial: Dial, games: PathBuf, data: PathBuf }
+struct App { panel: q2::Panel, input: q2::Input, canvas: Canvas, dial: Dial, percent: i32, start: Instant, games: PathBuf, data: PathBuf }
 
 impl App {
     fn show(&mut self) { self.panel.show(&self.canvas); }
+    /// Milliseconds, for controls.rs.
+    fn now(&self) -> u64 { self.start.elapsed().as_millis() as u64 + 1000 }
     /// `name`, as it is, over a title and text in the player's language.
     fn message(&mut self, name: &str, title: &str, text: &str) {
         self.canvas.clear(PAGE);
@@ -110,7 +93,7 @@ impl App {
         self.message(name, title, text);
         if !detail.is_empty() { self.canvas.wrapped(240, 280, detail, 0x6a7382); self.show(); }
         while !q2::QUIT.load(Relaxed) {
-            if self.input.wait(200).iter().any(|e| matches!(e, Event::Key(CENTRE, false) | Event::Key(RETURN, false) | Event::Up(..))) { return; }
+            if self.input.wait(200).iter().any(|e| matches!(e, Event::Key(CENTRE, false) | Event::Key(RETURN, false) | Event::Up(..))) { let now = self.now(); self.dial.pressed(now); return; }
         }
     }
     /// A list driven by wheel, Centre, Return and taps; each row is a text and
@@ -121,7 +104,7 @@ impl App {
         let high = 56 + if title.is_empty() { 0 } else { 26 } + rows.len() as i32 * ROW;
         let top = (screen::H as i32 - high) / 2;
         let first = top + high - 10 - rows.len() as i32 * ROW;
-        let mut dirty = true;
+        let (mut dirty, mut touch, mut held) = (true, None::<Finger>, Held::default());
         self.canvas.dim();
         self.canvas.panel(LEFT - 10, top, W as i32 - 2 * LEFT + 20, high, 16, 0x1b1f28);
         self.canvas.centre(top + 30, true, &Canvas::fit(name, true, 280), INK);
@@ -140,15 +123,19 @@ impl App {
                 dirty = false;
             }
             for e in self.input.wait(200) {
+                let now = self.now();
+                if let Event::Key(k, down) = e { if held.news(k, down) { self.dial.pressed(now); } }
                 match e {
                     Event::Wheel(n) => {
-                        let to = (at as i32 + self.dial.turn(n)).clamp(0, rows.len() as i32 - 1) as usize;
+                        let to = self.dial.turn(n, now, at, rows.len());
                         dirty |= to != at;
                         at = to;
                     }
                     Event::Key(CENTRE, false) => return Some(at),
                     Event::Key(RETURN, false) => return None,
-                    Event::Up(_, y) if y >= first && y < first + rows.len() as i32 * ROW => return Some(((y - first) / ROW) as usize),
+                    Event::Down(x, y) => touch = Some(Finger::down(x, y)),
+                    Event::Move(x, y) => if let Some(f) = &mut touch { f.moved(x, y); },
+                    Event::Up(_, y) => if touch.take().is_some_and(|f| f.tapped()) && y >= first && y < first + rows.len() as i32 * ROW { return Some(((y - first) / ROW) as usize); },
                     _ => {}
                 }
             }
@@ -159,10 +146,11 @@ impl App {
     /// Cover Flow. None: leave the app.
     fn browse(&mut self, games: &[library::Game], covers: &mut covers::Covers, start: usize) -> Option<usize> {
         let (mut to, mut at) = (start, start as f32);
-        let (mut touch, mut dirty) = (None::<(i32, i32, bool)>, true);
+        let (mut touch, mut dirty, mut held) = (None::<Drag>, true, Held::default());
+        let mut dragged = false; // the covers are where the finger has them
         while !q2::QUIT.load(Relaxed) {
-            let moving = (to as f32 - at).abs() > 0.004;
-            if moving { at += (to as f32 - at) * 0.28; dirty = true; } else if at != to as f32 { at = to as f32; dirty = true; }
+            let moving = !dragged && (to as f32 - at).abs() > 0.004;
+            if dragged {} else if moving { at += (to as f32 - at) * 0.28; dirty = true; } else if at != to as f32 { at = to as f32; dirty = true; }
             dirty |= covers.step(games, to);
             if dirty {
                 covers.draw(&mut self.canvas, games, at, &format!("{} / {}", to + 1, games.len()));
@@ -170,16 +158,30 @@ impl App {
                 dirty = false;
             }
             for e in self.input.wait(if moving { 12 } else { 50 }) {
+                let now = self.now();
+                let news = match e { Event::Key(k, down) => held.news(k, down), _ => true };
+                if let (Event::Key(..), true) = (e, news) { self.dial.pressed(now); }
+                if matches!(e, Event::Key(..) | Event::Wheel(_)) { touch = None; dragged = false; } // a lift that went unseen
                 let step = |to: usize, n: i32| (to as i32 + n).clamp(0, games.len() as i32 - 1) as usize;
                 match e {
-                    Event::Wheel(n) => to = step(to, self.dial.turn(n)),
-                    Event::Key(PREV, true) => to = step(to, -1),
-                    Event::Key(NEXT, true) => to = step(to, 1),
+                    Event::Wheel(n) => to = self.dial.turn(n, now, to, games.len()),
+                    Event::Key(PREV, true) if news => to = step(to, -1),
+                    Event::Key(NEXT, true) if news => to = step(to, 1),
                     Event::Key(CENTRE, false) => return Some(to),
                     Event::Key(RETURN, false) => return None,
-                    Event::Down(x, y) => touch = Some((x, y, false)),
-                    Event::Move(x, y) => if let Some((x0, _, _)) = touch { let n = (x0 - x) / 46; if n != 0 { to = step(to, n); touch = Some((x, y, true)); } },
-                    Event::Up(x, _) => { if let Some((_, _, false)) = touch { let n = (x - W as i32 / 2) / 74; if n == 0 { return Some(to); } to = step(to, n.signum()); } touch = None; }
+                    Event::Down(x, y) => { dragged = moving; touch = Some(Drag::down(x, y, at, moving)); }
+                    Event::Move(x, y) => if let Some(p) = touch.as_mut().and_then(|d| d.moved(x, y, now, games.len())) {
+                        (dragged, at, dirty) = (true, p, true);
+                        to = step(p.round() as usize, 0);
+                    },
+                    Event::Up(x, _) => {
+                        dragged = false;
+                        match touch.take().map(|d| d.lift(now, at, games.len())) {
+                            Some(Lift::Tap) => match cover_at(x, W as i32 / 2) { 0 => return Some(to), n => if (0..games.len() as i32).contains(&(to as i32 + n)) { to = step(to, n) } },
+                            Some(Lift::To(i)) => to = i,
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -236,36 +238,35 @@ impl App {
         let mut s = match Session::start(bundle, &saves, before.sound, before.safe) { Ok(s) => s, Err(e) => { eprintln!("can't start: {e}"); return self.hold_message(name, "Can't open this game", "", &e) } };
         let mut opt = Options::read(&self.data, name, s.by_touch);
         eprintln!("playing {name} from {}", bundle.display());
-        let (mut seen, mut touch, mut force) = (0, None::<(i32, i32, bool)>, true);
+        let (mut seen, mut touch, mut force) = (0, None::<Finger>, true);
+        let mut wheel = controls::Wheel::new(self.percent);
         let (mut clock, mut frames, mut last, mut slowest) = (Instant::now(), 0, Instant::now(), Duration::ZERO);
-        let mut held: Vec<u32> = Vec::new();
+        let mut held = Held::default();
         loop {
             if q2::QUIT.load(Relaxed) { s.quit(Duration::from_millis(1500)); return; }
             if s.over() { break; }
             let mut menu = false;
             for e in self.input.wait(8) {
+                let now = self.now();
+                if let Event::Key(k, down) = e { if !held.news(k, down) { continue; } wheel.pressed(now); }
                 match e {
-                    Event::Wheel(n) => s.turn(n),
+                    Event::Wheel(n) => s.turn(wheel.turn(n, now, opt.feel)),
                     Event::Key(CENTRE, d) => s.key(EappKey::Action, d),
                     // always Menu, also where the wheel is only touched: games pause with it
                     Event::Key(RETURN, d) => s.key(EappKey::Menu, d),
                     Event::Key(k @ (PLAY | PREV | NEXT), d) => {
-                        held.retain(|&h| h != k);
-                        if d { held.push(k); }
                         if opt.touch { // the button's side of the wheel, touched but not clicked
-                            s.finger(held.last().map(|&k| match k { NEXT => 0, PREV => 128, _ => 192 }));
+                            s.finger(held.last(&[PLAY, PREV, NEXT]).map(|k| match k { NEXT => 0, PREV => 128, _ => 192 }));
                         } else { s.key(match k { PLAY => EappKey::Down, PREV => EappKey::Left, _ => EappKey::Right }, d); }
                     }
-                    Event::Down(x, y) => { touch = Some((x, y, false)); if opt.touch { if let Some(a) = angle(x, y) { s.finger(Some(a)); touch = Some((x, y, true)); } } }
-                    Event::Move(x, y) => if let Some((x0, y0, _)) = touch {
-                        let (dx, dy) = (x - x0, y - y0);
-                        if opt.touch { if let Some(a) = angle(x, y) { s.finger(Some(a)); touch = Some((x, y, true)); } }
-                        else if dx.abs().max(dy.abs()) >= 28 {
-                            s.tap(if dx.abs() > dy.abs() { if dx > 0 { EappKey::Right } else { EappKey::Left } } else if dy > 0 { EappKey::Down } else { EappKey::Up });
-                            touch = Some((x, y, true));
-                        }
-                    },
-                    Event::Up(..) => { menu |= matches!(touch, Some((_, _, false))); if opt.touch { s.finger(None); } touch = None; }
+                    Event::Down(x, y) | Event::Move(x, y) => {
+                        if matches!(e, Event::Down(..)) { touch = Some(Finger::down(x, y)); }
+                        let Some(f) = &mut touch else { continue };
+                        let way = f.moved(x, y);
+                        if opt.touch { if let Some(a) = angle(x, y) { s.finger(Some(a)); f.used(); } }
+                        else if let Some(w) = way { s.tap(match w { Way::Left => EappKey::Left, Way::Right => EappKey::Right, Way::Up => EappKey::Up, Way::Down => EappKey::Down }); }
+                    }
+                    Event::Up(..) => { menu |= touch.take().is_some_and(|f| f.tapped()); if opt.touch { s.finger(None); } }
                     _ => {}
                 }
             }
@@ -295,18 +296,21 @@ impl App {
                 loop {
                     self.canvas.clear(0);
                     self.canvas.picture(&s.frame, opt.fill);
+                    let feel = format!("{}%", opt.feel);
                     let rows = [("Resume", ""),
                         ("Sound", if !sound::can_take_sound() { "Update Q2 Pod" } else if opt.sound { "Game" } else { "My music" }),
                         ("Picture", if opt.fill { "Full width" } else { "Original size" }),
                         ("Wheel", if opt.touch { "Touch" } else { "Turn" }),
+                        ("Sensitivity", &feel),
                         ("Speed", if opt.safe { "Safe mode (slower)" } else { "Fast" }),
                         ("Save and leave", "")];
                     match self.choose(name, "", &rows, row) {
                         Some(1) => { row = 1; opt.sound = !opt.sound; s.sound(opt.sound); s.pause(true); }
                         Some(2) => { row = 2; opt.fill = !opt.fill; }
                         Some(3) => { row = 3; opt.touch = !opt.touch; }
-                        Some(4) => { row = 4; opt.safe = !opt.safe; s.set_safe(opt.safe); }
-                        Some(5) => { self.message(name, "Saving...", ""); s.quit(Duration::from_secs(2)); return; }
+                        Some(4) => { row = 4; opt.feel = FEELS[(FEELS.iter().position(|&f| f == opt.feel).unwrap_or(1) + 1) % FEELS.len()]; }
+                        Some(5) => { row = 5; opt.safe = !opt.safe; s.set_safe(opt.safe); }
+                        Some(6) => { self.message(name, "Saving...", ""); s.quit(Duration::from_secs(2)); return; }
                         _ => break,
                     }
                     opt.write(&self.data, name);
@@ -477,9 +481,10 @@ fn start(args: Vec<String>) -> i32 {
     let config = PathBuf::from(std::env::var_os("Q2_DATA_ROOT").unwrap_or_else(|| "/mnt/data".into()));
     let translated = lang::start(&config, &home.join("lang"));
     eprintln!("q2-ipg-emu {}{}", env!("APP_VERSION"), if translated { ", translated" } else { "" });
-    let dial = Dial::new(&String::from_utf8_lossy(&std::fs::read(config.join("config.ini")).unwrap_or_default()));
+    let percent = controls::sensitivity(&String::from_utf8_lossy(&std::fs::read(config.join("config.ini")).unwrap_or_default()));
+    eprintln!("wheel: Q2 Pod\'s sensitivity is {percent}%");
     let (panel, input) = match (q2::Panel::open(), q2::Input::open()) { (Ok(p), Ok(i)) => (p, i), (p, i) => { eprintln!("display {:?}, input {:?}", p.err(), i.err()); return 1 } };
-    App { panel, input, canvas: Canvas::new(), dial, games, data }.run();
+    App { panel, input, canvas: Canvas::new(), dial: Dial::new(percent), percent, start: Instant::now(), games, data }.run();
     0
 }
 

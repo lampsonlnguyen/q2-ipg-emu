@@ -25,6 +25,7 @@ Full width	14	164	1
 Wheel	14	118	1
 Turn	14	164	1
 Touch	14	164	1
+Sensitivity	14	118	1
 Speed	14	118	1
 Fast	14	164	1
 Save and leave	14	280	1
