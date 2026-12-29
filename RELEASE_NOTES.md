@@ -1,10 +1,17 @@
-**Beta: not yet run on a real Q2.** It now runs in the real Q2 Pod firmware (2.1.3) in the Q2 emulator, from the Games list to play, sound, saves and back.
+**Tested in the real Q2 Pod firmware (2.1.3) in the Q2 emulator;** reports from a real Q2 are welcome.
 
 An emulator for iPod click-wheel games on the Shanling Q2 with Q2 Pod. It runs your own decrypted `.ipg` games; none are included.
 
-**New since 0.3** (the app is the same as 0.4.0-beta.1)
+**New since 0.4.0-beta.2: controls that match Q2 Pod**
+- **Wheel in games:** the travel of one Q2 Pod row is one step in a game's menu, at your Wheel Sensitivity. Before, it ran faster and ignored the setting.
+- **Sensitivity** in the options, 50 to 200%, kept for each game.
+- **Swipes** in a game are one press each, however long.
+- **Covers** follow the finger, and a flick glides on. Small movements no longer count as a tap.
+- **Buttons** that brush the wheel don't turn it.
+- **Long lists** speed up in a long spin, and go round after a pause at the end.
+
+**New since 0.3**
 - **Faster:** a frame of Pac-Man takes about 40% less work.
-- **Wheel:** one notch is one game, as in Q2 Pod's menus, and it follows Q2 Pod's Wheel Sensitivity. Before, it skipped games.
 - **Crashes:** details go to the log, and the next start of that game offers a slower safe mode. Options has it too.
 - **Unpacking** shows its progress, can be cancelled with Return, and says when the card is full.
 - **The list** stays smooth while covers load, and side covers have clean edges. Options are on a panel, easier to read.
